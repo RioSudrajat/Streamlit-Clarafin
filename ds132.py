@@ -7,9 +7,11 @@ Cara jalankan:
 """
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import date, datetime, timedelta, timezone
 import inspect
+import json
 import os
 from pathlib import Path
 import re
@@ -1316,8 +1318,9 @@ def build_clarafin_system_prompt(current_date_wib: str | None = None) -> str:
         "1. Berikan helpful hint edukatif secara netral, seimbang, dan terstruktur (misalnya diversifikasi dana darurat/aset likuid, manajemen arus kas, Snowball vs Avalanche, atau tiga pola rekening pasutri) disertai angka faktual pengguna bila relevan.\n"
         "2. Panggil search_financial_knowledge HANYA jika pengguna secara eksplisit meminta angka statistik/kurs/regulasi terkini (misalnya 'berapa kurs rupiah hari ini' atau 'BI-Rate bulan ini'). Untuk pertanyaan strategi umum (termasuk cara mengatur keuangan saat kurs melemah), JANGAN panggil search_financial_knowledge, langsung berikan prinsip edukasi netral dan panggil match_experts_and_package.\n"
         "3. DILARANG mendikte keputusan final yang mengikat atau merekomendasikan merek/produk saham, reksadana, kripto, valas, atau asuransi tertentu.\n"
-        "4. Tutup dengan soft boundary ramah dan WAJIB panggil match_experts_and_package agar kartu paket dan 1-3 konsultan Clarafin muncul di layar.\n"
-        "5. Jangan memanggil match_experts_and_package untuk pencatatan transaksi rutin."
+        "4. Tutup dengan soft boundary ramah dan WAJIB panggil match_experts_and_package agar kartu paket dan 1-3 konsultan Clarafin muncul di layar (gunakan target='couple' dan main_topic='house_wedding' bila menyangkut rekening pasangan/pranikah).\n"
+        "5. Jangan memanggil match_experts_and_package untuk pencatatan transaksi rutin.\n"
+        "6. DILARANG menulis nama fungsi atau sintaks pemanggilan tool seperti match_experts_and_package({...}) di dalam teks jawaban ke pengguna; selalu panggil tool melalui mekanisme resmi."
     )
 
 
@@ -1912,6 +1915,188 @@ _ERROR_KIND_LABELS: dict[str, str] = {
 }
 
 
+_LEAKED_TOOL_NAMES: tuple[str, ...] = (
+    "get_user_wallets",
+    "get_cashflow_summary",
+    "get_budget_and_bills_status",
+    "check_and_prepare_transaction",
+    "propose_goal_draft",
+    "propose_budget_draft",
+    "propose_bill_draft",
+    "match_experts_and_package",
+    "search_financial_knowledge",
+)
+_LEAKED_TOOL_PATTERN = re.compile(
+    rf"(?:<function=|call:)?\b(?P<name>{'|'.join(_LEAKED_TOOL_NAMES)})\b\s*(?:>|\()\s*\{{",
+    re.DOTALL,
+)
+
+
+def _extract_balanced_brace_span(text: str, open_idx: int) -> int | None:
+    """Return closing brace index matching text[open_idx] == '{', respecting JSON/Python strings."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
+        return None
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _parse_leaked_args_dict(raw_obj: str) -> dict[str, Any] | None:
+    """Safely parse leaked JSON or Python-literal dict arguments."""
+    try:
+        parsed = json.loads(raw_obj)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        pass
+    try:
+        parsed = ast.literal_eval(raw_obj)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _filter_kwargs_for_fn(fn: Any, raw_args: dict[str, Any]) -> dict[str, Any]:
+    """Filter parsed argument dict to parameters accepted by deterministic tool helper fn."""
+    allowed = set(inspect.signature(fn).parameters.keys())
+    return {k: v for k, v in raw_args.items() if k in allowed}
+
+
+def _execute_recovered_tool_call(
+    tool_name: str,
+    args: dict[str, Any],
+    artifacts: dict[str, Any],
+    db: dict[str, Any],
+) -> None:
+    """Execute deterministic tool helper when an open-weight model leaked raw tool syntax into text."""
+    steps = artifacts.setdefault("thinking_steps", [])
+
+    def _add_step(title: str, detail: str) -> None:
+        steps.append({
+            "step_number": len(steps) + 1,
+            "title": title,
+            "detail": detail,
+            "status": "completed",
+        })
+
+    if tool_name == "match_experts_and_package" and artifacts.get("matching") is None:
+        res = tool_match_experts_and_package(**_filter_kwargs_for_fn(tool_match_experts_and_package, args))
+        artifacts["matching"] = res
+        _add_step(
+            "Mencocokkan paket & konsultan",
+            f"Paket {res['recommended_package']['category_tag']} + {len(res['consultants'])} konsultan",
+        )
+    elif tool_name == "check_and_prepare_transaction" and artifacts.get("transaction_draft") is None and artifacts.get("wallet_creation_draft") is None:
+        kwargs = _filter_kwargs_for_fn(tool_check_and_prepare_transaction, args)
+        if kwargs.get("items"):
+            res = tool_check_and_prepare_transaction(db, **kwargs)
+            if res["status"] == "missing_wallet":
+                artifacts["wallet_creation_draft"] = res["wallet_creation_draft"]
+                _add_step("Validasi prasyarat dompet", f"Dompet {res['wallet_creation_draft']['institution_name']} belum terdaftar")
+            else:
+                artifacts["transaction_draft"] = res["transaction_draft"]
+                _add_step(
+                    "Menyiapkan draf transaksi",
+                    f"{res['transaction_draft']['item_count']} item senilai {format_idr(res['transaction_draft']['total_amount_idr'])}",
+                )
+    elif tool_name == "propose_goal_draft" and artifacts.get("goal_draft") is None:
+        kwargs = _filter_kwargs_for_fn(tool_propose_goal_draft, args)
+        if kwargs.get("title") and kwargs.get("target_amount_idr") is not None:
+            res = tool_propose_goal_draft(db, **kwargs)
+            artifacts["goal_draft"] = res
+            _add_step("Menyiapkan draf Goal", f"{res['title']} ({format_idr(res['target_amount_idr'])})")
+    elif tool_name == "propose_budget_draft" and artifacts.get("budget_draft") is None:
+        kwargs = _filter_kwargs_for_fn(tool_propose_budget_draft, args)
+        if kwargs.get("category") and kwargs.get("limit_amount_idr") is not None:
+            res = tool_propose_budget_draft(db, **kwargs)
+            artifacts["budget_draft"] = res
+            _add_step("Menyiapkan draf Budget", f"{res['category']} maks {format_idr(res['limit_amount_idr'])}")
+    elif tool_name == "propose_bill_draft" and artifacts.get("bill_draft") is None:
+        kwargs = _filter_kwargs_for_fn(tool_propose_bill_draft, args)
+        if kwargs.get("title") and kwargs.get("amount_idr") is not None and kwargs.get("due_day") is not None:
+            res = tool_propose_bill_draft(**kwargs)
+            artifacts["bill_draft"] = res
+            _add_step("Menyiapkan draf Tagihan", f"{res['title']} ({format_idr(res['amount_idr'])})")
+    elif tool_name == "get_cashflow_summary" and artifacts.get("money_flow_card") is None and artifacts.get("spending_breakdown_table") is None:
+        kwargs = _filter_kwargs_for_fn(tool_get_cashflow_summary, args)
+        res = tool_get_cashflow_summary(db, **kwargs)
+        if res["group_by"] == "income_to_expense_flow":
+            artifacts["money_flow_card"] = res
+        elif (res["group_by"] in ("merchant", "wallet") or bool(kwargs.get("keyword_filter"))) and (res["rows"] or res["expense_categories"]):
+            artifacts["spending_breakdown_table"] = res
+
+
+def recover_and_strip_leaked_tool_calls(
+    text: str,
+    artifacts: dict[str, Any],
+    db: dict[str, Any],
+) -> str:
+    """Recover leaked raw tool calls emitted in AIMessage text, execute deterministic actions, and strip raw syntax."""
+    if not text or not any(name in text for name in _LEAKED_TOOL_NAMES):
+        return text
+
+    spans_to_remove: list[tuple[int, int]] = []
+    pos = 0
+    while pos < len(text):
+        match = _LEAKED_TOOL_PATTERN.search(text, pos)
+        if not match:
+            break
+        open_brace = match.end() - 1
+        close_brace = _extract_balanced_brace_span(text, open_brace)
+        if close_brace is None:
+            pos = match.end()
+            continue
+
+        raw_obj = text[open_brace : close_brace + 1]
+        args = _parse_leaked_args_dict(raw_obj)
+        end_idx = close_brace + 1
+        tail = text[end_idx:]
+        tail_match = re.match(r"\s*(?:\)|</function>)", tail)
+        if tail_match:
+            end_idx += tail_match.end()
+
+        if args is not None:
+            try:
+                _execute_recovered_tool_call(match.group("name"), args, artifacts, db)
+            except Exception:
+                pass
+            spans_to_remove.append((match.start(), end_idx))
+        pos = end_idx
+
+    if not spans_to_remove:
+        return text
+
+    parts: list[str] = []
+    cursor = 0
+    for s_idx, e_idx in spans_to_remove:
+        parts.append(text[cursor:s_idx])
+        cursor = e_idx
+    parts.append(text[cursor:])
+
+    cleaned = "".join(parts)
+    cleaned = re.sub(r"```[a-zA-Z0-9_-]*\s*```", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned or "Berikut kartu rekomendasi dan draf yang sudah disiapkan di bawah ini."
+
+
 def _merge_transaction_draft(
     existing_draft: dict[str, Any] | None,
     new_draft: dict[str, Any],
@@ -2093,9 +2278,10 @@ def run_clarafin_turn(
         try:
             result = future.result(timeout=attempt_timeout)
             ai_raw = extract_text_from_message(result["messages"][-1].content)
+            ai_clean = recover_and_strip_leaked_tool_calls(ai_raw, artifacts, db)
             return {
                 "role": "AI",
-                "text": normalize_narrative_idr(ai_raw),
+                "text": normalize_narrative_idr(ai_clean),
                 "is_prefiltered": False,
                 "quota_cost": 1,
                 "elapsed_sec": round(time.perf_counter() - started, 2),

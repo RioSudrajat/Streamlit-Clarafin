@@ -668,5 +668,51 @@ def test_windowed_messages_annotates_past_draft_status_within_char_limit():
     assert "giliran sebelumnya" in ai_hist_2.lower() or "jangan dibuat ulang" in ai_hist_2.lower()
 
 
+def test_recover_leaked_tool_calls_executes_matching_and_strips_raw_call(monkeypatch):
+    leaked_reply = (
+        "Saya akan menghubungkan Anda dengan paket konsultasi resmi Clarafin serta 1-3 konsultan bersertifikat.\n\n"
+        'match_experts_and_package({ "budget_tier": "", "main_topic": "debt_cashflow", "method": "online", '
+        '"specific_tags": ["debt_repayment", "joint_account"], "target": "personal", '
+        '"user_goal_summary": "Pelunasan SPayLater & sewa kos, persiapan rekening bersama, dan pencapaian goal dana nikah Rp 60 jt dalam 12 bulan." })'
+    )
+
+    class LeakingAgent:
+        def invoke(self, *_args, **_kwargs):
+            return {"messages": [ds132.AIMessage(content=leaked_reply)]}
+
+    monkeypatch.setattr(
+        ds132,
+        "create_clarafin_agent_and_artifacts",
+        lambda *, db, api_key, model_name, timeout_sec=None, provider=None: (LeakingAgent(), {"thinking_steps": []}),
+    )
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    res = ds132.run_clarafin_turn(
+        "cicilan SPayLater berat, siapin rekening bersama nikah",
+        [],
+        db,
+        provider="groq",
+        model_name="openai/gpt-oss-120b",
+        provider_keys={"google": "", "groq": "gsk_dummy", "xai": ""},
+        turn_timeout_sec=5.0,
+    )
+
+    assert "match_experts_and_package(" not in res["text"]
+    assert "paket konsultasi resmi clarafin" in res["text"].lower()
+    assert res["artifacts"]["matching"] is not None
+    assert len(res["artifacts"]["matching"]["consultants"]) >= 1
+
+    # Also handle nested braces (items=[{...}]) and XML <function=...> tag leaks cleanly
+    nested_leaked = (
+        "Berikut drafnya:\n"
+        '```tool\ncheck_and_prepare_transaction({"items": [{"title": "Kopi", "amount_idr": "25k", "type": "expense"}], "default_wallet_hint": "gopay"})\n```'
+    )
+    art2: dict = {"thinking_steps": []}
+    cleaned = ds132.recover_and_strip_leaked_tool_calls(nested_leaked, art2, db)
+    assert "check_and_prepare_transaction" not in cleaned
+    assert art2["transaction_draft"]["item_count"] == 1
+    assert art2["transaction_draft"]["total_amount_idr"] == 25000
+
+
+
 
 
