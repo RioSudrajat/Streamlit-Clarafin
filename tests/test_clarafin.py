@@ -518,3 +518,89 @@ def test_streamlit_sidebar_renders_multi_provider_controls():
     assert at.session_state["chat_history"][-1]["model_used"] == "prefilter"
 
 
+def test_run_clarafin_turn_preserves_explicit_google_provider_for_custom_models(monkeypatch):
+    seen: list[tuple[str | None, str]] = []
+
+    class FakeGoogleAgent:
+        def invoke(self, *_args, **_kwargs):
+            return {"messages": [ds132.AIMessage(content="Berhasil pakai custom Google model.")]}
+
+    def fake_factory(*, db, api_key, model_name, timeout_sec=None, provider=None):
+        seen.append((provider, model_name))
+        return FakeGoogleAgent(), {"thinking_steps": []}
+
+    monkeypatch.setattr(ds132, "create_clarafin_agent_and_artifacts", fake_factory)
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    res = ds132.run_clarafin_turn(
+        "cek saldo BCA aku",
+        [],
+        db,
+        provider="google",
+        model_name="gemma-3-27b-it",
+        provider_keys={"google": "gem-key", "groq": "", "xai": ""},
+        turn_timeout_sec=5.0,
+    )
+    assert seen[0] == ("google", "gemma-3-27b-it")
+    assert res["provider_used"] == "google"
+    llm = ds132.build_chat_llm(api_key="gem-key", model_name="gemma-3-27b-it", provider="google")
+    assert type(llm).__name__ == "ChatGoogleGenerativeAI"
+
+
+def test_clear_provider_cooldowns_on_key_update():
+    cooldowns = {
+        "provider:xai": 2000.0,
+        "model:xai:grok-4.3": 2000.0,
+        "provider:groq": 2000.0,
+    }
+    ds132.clear_provider_cooldowns(cooldowns, "xai")
+    assert "provider:xai" not in cooldowns
+    assert "model:xai:grok-4.3" not in cooldowns
+    assert cooldowns["provider:groq"] == 2000.0
+
+
+def test_fallback_chain_caps_siblings_and_preserves_cross_provider_budget(monkeypatch):
+    keys = {"google": "g-key", "groq": "groq-key", "xai": "xai-key"}
+    chain = ds132.build_fallback_chain("google", "gemini-3.5-flash-lite", keys)
+    google_entries = [c for c in chain if c[0] == "google"]
+    assert len(google_entries) <= 2
+    assert ("groq", "openai/gpt-oss-120b") in chain
+    assert ("xai", "grok-4.3") in chain
+    assert len(chain) <= 6
+
+    recorded_timeouts: list[tuple[str, float]] = []
+
+    class FakeAgent:
+        def __init__(self, prov: str):
+            self.prov = prov
+
+        def invoke(self, *_args, **_kwargs):
+            if self.prov == "google":
+                raise RuntimeError("504 DEADLINE_EXCEEDED")
+            return {"messages": [ds132.AIMessage(content="Sukses di Groq")]}
+
+    def fake_factory(*, db, api_key, model_name, timeout_sec=None, provider=None):
+        prov = ds132.infer_model_provider(model_name, provider)
+        recorded_timeouts.append((prov, float(timeout_sec)))
+        return FakeAgent(prov), {"thinking_steps": []}
+
+    monkeypatch.setattr(ds132, "create_clarafin_agent_and_artifacts", fake_factory)
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    res = ds132.run_clarafin_turn(
+        "cek arus kas bulan ini",
+        [],
+        db,
+        provider="google",
+        model_name="gemini-3.5-flash-lite",
+        provider_keys=keys,
+        turn_timeout_sec=60.0,
+    )
+    assert res["provider_used"] == "groq"
+    assert all(t <= 20.0 for _, t in recorded_timeouts)
+
+
+def test_google_429_with_billing_help_url_not_misclassified_as_auth():
+    err = RuntimeError("429 RESOURCE_EXHAUSTED: Quota exceeded. For more information, check your plan and billing details.")
+    assert ds132.classify_llm_error(err, "google") == "model_rate_or_payload"
+
+
+

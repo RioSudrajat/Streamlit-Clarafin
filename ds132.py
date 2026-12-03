@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import date, datetime, timedelta, timezone
+import inspect
 import os
 from pathlib import Path
 import re
@@ -1716,8 +1717,13 @@ def classify_llm_error(exc: Exception, provider: str = "google") -> str:
         "unauthorized",
         "authentication",
         "permission denied",
+        "permission_denied",
         "insufficient_quota",
-        "billing",
+        "billing account",
+        "billing not active",
+        "billing_not_active",
+        "enable billing",
+        "credit balance",
         "credits",
         "requests per day",
         "tokens per day",
@@ -1815,35 +1821,52 @@ def record_provider_cooldown(
         cooldowns[key] = max(cooldowns.get(key, 0.0), ts + 120.0)
 
 
+def clear_provider_cooldowns(cooldowns: dict[str, float], provider: str) -> None:
+    """Clear provider- and model-level cooldowns for a provider (e.g., when its API key changes)."""
+    cooldowns.pop(f"provider:{provider}", None)
+    prefix = f"model:{provider}:"
+    for key in [k for k in cooldowns if k.startswith(prefix)]:
+        cooldowns.pop(key, None)
+
+
 def build_fallback_chain(
     primary_provider: str,
     primary_model: str,
     provider_keys: dict[str, str],
     cooldowns: dict[str, float] | None = None,
     now: float | None = None,
+    max_per_provider: int = 2,
 ) -> list[tuple[str, str]]:
-    """Build ordered (provider, model_id) fallback chain restricted to active API keys & cooldown state."""
+    """Build ordered (provider, model_id) fallback chain capped per provider and restricted to active keys."""
     has_key = {prov: bool((provider_keys.get(prov) or "").strip()) for prov in PROVIDER_CONFIGS}
     ordered: list[tuple[str, str]] = []
 
-    def _add(prov: str, mid: str) -> None:
-        cand = (prov, mid)
-        if has_key.get(prov) and mid and cand not in ordered:
-            ordered.append(cand)
-
-    # 1. User's selected primary model + fast same-provider siblings
-    _add(primary_provider, primary_model)
-    for item in DEFAULT_MODEL_CATALOG:
-        if item["provider"] == primary_provider:
-            _add(primary_provider, item["model_id"])
-
-    # 2. Cross-provider fallback order restricted to active keys
-    for prov in PROVIDER_PRIORITY:
-        if prov == primary_provider or not has_key.get(prov):
-            continue
+    def _add_for_provider(prov: str, first_model: str | None = None) -> None:
+        if not has_key.get(prov):
+            return
+        added_for_prov = 0
+        if first_model:
+            cand = (prov, first_model)
+            if cand not in ordered:
+                ordered.append(cand)
+                added_for_prov += 1
         for item in DEFAULT_MODEL_CATALOG:
-            if item["provider"] == prov:
-                _add(prov, item["model_id"])
+            if added_for_prov >= max_per_provider:
+                break
+            if item["provider"] != prov:
+                continue
+            cand = (prov, item["model_id"])
+            if cand not in ordered:
+                ordered.append(cand)
+                added_for_prov += 1
+
+    # 1. User's selected primary model + at most 1 fast same-provider sibling
+    _add_for_provider(primary_provider, primary_model)
+
+    # 2. Cross-provider fallback order restricted to active keys (capped per provider)
+    for prov in PROVIDER_PRIORITY:
+        if prov != primary_provider and has_key.get(prov):
+            _add_for_provider(prov)
 
     if not ordered:
         return []
@@ -1966,7 +1989,9 @@ def run_clarafin_turn(
 
         has_fallback = any(p not in skip_providers for p, _ in candidates[idx + 1 :])
         if has_fallback:
-            attempt_timeout = min(remaining * 0.65, 25.0) if turn_timeout_sec >= 25.0 else remaining * 0.65
+            remaining_slots = sum(1 for p, _ in candidates[idx:] if p not in skip_providers)
+            per_slot = remaining / max(1, min(remaining_slots, 3))
+            attempt_timeout = min(remaining * 0.65, max(12.0, per_slot)) if turn_timeout_sec >= 25.0 else remaining * 0.65
         else:
             attempt_timeout = remaining
         llm_timeout = max(0.5, min(DEFAULT_LLM_TIMEOUT_SEC, attempt_timeout))
@@ -1977,7 +2002,10 @@ def run_clarafin_turn(
             "model_name": candidate_model,
             "timeout_sec": llm_timeout,
         }
-        if candidate_provider != "google":
+        sig_params = inspect.signature(create_clarafin_agent_and_artifacts).parameters
+        if "provider" in sig_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        ):
             factory_kwargs["provider"] = candidate_provider
 
         agent, artifacts = create_clarafin_agent_and_artifacts(**factory_kwargs)
@@ -2412,6 +2440,8 @@ def main() -> None:
                     type="password",
                     key=f"input_key_{prov}",
                 ).strip()
+                if entered != ui_val:
+                    clear_provider_cooldowns(st.session_state["provider_cooldowns"], prov)
                 st.session_state["ui_api_keys"][prov] = entered
                 if entered:
                     st.caption(f"{cfg['label']}: aktif dari input sesi")
