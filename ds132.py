@@ -1501,6 +1501,7 @@ def create_clarafin_agent_and_artifacts(
     api_key: str,
     model_name: str = DEFAULT_MODEL_NAME,
     timeout_sec: float = DEFAULT_LLM_TIMEOUT_SEC,
+    provider: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Construct LangChain agent with Clarafin @tool declarations and a per-turn artifacts collector."""
     artifacts: dict[str, Any] = {
@@ -1673,7 +1674,12 @@ def create_clarafin_agent_and_artifacts(
             _log_step("Fallback referensi lokal", "Pencarian web dilewati karena timeout/gangguan")
         return output
 
-    llm = build_chat_llm(api_key=api_key, model_name=model_name, timeout_sec=timeout_sec)
+    llm = build_chat_llm(
+        api_key=api_key,
+        model_name=model_name,
+        timeout_sec=timeout_sec,
+        provider=provider,
+    )
     tools = [
         get_user_wallets,
         get_cashflow_summary,
@@ -1863,15 +1869,47 @@ def _is_transient_llm_error(exc: Exception) -> bool:
     return classify_llm_error(exc) != "fatal_local"
 
 
+_ERROR_KIND_LABELS: dict[str, str] = {
+    "auth_or_quota": "API key tidak valid / kuota provider habis",
+    "org_rate_limit": "kena rate limit / TPM organisasi",
+    "model_rate_or_payload": "kena limit rate / ukuran payload model",
+    "transient": "timeout / gangguan sementara server",
+    "model_or_tool_error": "model tidak mendukung / gagal tool calling",
+}
+
+
+def _build_windowed_messages(
+    chat_history: list[dict[str, Any]],
+    user_prompt: str,
+    provider: str,
+) -> list[Any]:
+    """Build trimmed message history sized cleanly for the target provider's rate/token ceiling."""
+    cfg = PROVIDER_CONFIGS.get(provider, PROVIDER_CONFIGS["google"])
+    msg_limit = int(cfg.get("history_msg_limit", 10))
+    char_limit = int(cfg.get("history_char_limit", 1000))
+    windowed: list[Any] = []
+    for msg in chat_history[-msg_limit:]:
+        content = str(msg.get("text", ""))[:char_limit]
+        if msg["role"] == "User":
+            windowed.append(HumanMessage(content=content))
+        elif msg["role"] == "AI":
+            windowed.append(AIMessage(content=content))
+    windowed.append(HumanMessage(content=user_prompt))
+    return windowed
+
+
 def run_clarafin_turn(
     user_prompt: str,
     chat_history: list[dict[str, Any]],
     db: dict[str, Any],
-    api_key: str,
+    api_key: str = "",
     model_name: str = DEFAULT_MODEL_NAME,
     turn_timeout_sec: float = DEFAULT_TURN_TIMEOUT_SEC,
+    provider: str | None = None,
+    provider_keys: dict[str, str] | None = None,
+    cooldowns: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Execute one Clarafin AI turn: deterministic pre-filter first, else bounded LangChain agent with fallback."""
+    """Execute one Clarafin AI turn with deterministic pre-filter and cross-provider fallback."""
     started = time.perf_counter()
     greeting_reply = match_pure_greeting(user_prompt)
     if greeting_reply is not None:
@@ -1881,54 +1919,79 @@ def run_clarafin_turn(
             "is_prefiltered": True,
             "quota_cost": 0,
             "elapsed_sec": round(time.perf_counter() - started, 3),
+            "provider_used": "prefilter",
             "model_used": "prefilter",
+            "fallback_reason": "",
             "artifacts": {"thinking_steps": []},
         }
 
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY tidak ditemukan di file .env")
+    primary_provider = infer_model_provider(model_name, explicit_provider=provider)
+    if provider_keys is None:
+        effective_keys = {prov: "" for prov in PROVIDER_CONFIGS}
+        if (api_key or "").strip():
+            effective_keys[primary_provider] = api_key.strip()
+    else:
+        effective_keys = {
+            prov: str(provider_keys.get(prov, "")).strip()
+            for prov in PROVIDER_CONFIGS
+        }
+        if (api_key or "").strip() and not effective_keys.get(primary_provider):
+            effective_keys[primary_provider] = api_key.strip()
 
-    windowed_msgs: list[Any] = []
-    for msg in chat_history[-10:]:
-        content = str(msg.get("text", ""))[:1000]
-        if msg["role"] == "User":
-            windowed_msgs.append(HumanMessage(content=content))
-        elif msg["role"] == "AI":
-            windowed_msgs.append(AIMessage(content=content))
-    windowed_msgs.append(HumanMessage(content=user_prompt))
+    if not any(effective_keys.values()):
+        raise RuntimeError(
+            "Belum ada API key yang aktif. Isi GEMINI_API_KEY, GROQ_API_KEY, atau XAI_API_KEY di .env atau sidebar."
+        )
 
-    candidate_models = [model_name, FALLBACK_MODEL_NAME]
+    candidates = build_fallback_chain(
+        primary_provider=primary_provider,
+        primary_model=model_name,
+        provider_keys=effective_keys,
+        cooldowns=cooldowns,
+    )
+    if len(candidates) == 1 and candidates[0] == (primary_provider, FALLBACK_MODEL_NAME):
+        candidates.append((primary_provider, FALLBACK_MODEL_NAME))
 
     deadline = started + turn_timeout_sec
     last_exc: Exception | None = None
+    skip_providers: set[str] = set()
+    failure_notes: list[str] = []
 
-    for idx, candidate_model in enumerate(candidate_models):
+    for idx, (candidate_provider, candidate_model) in enumerate(candidates):
+        if candidate_provider in skip_providers:
+            continue
         remaining = deadline - time.perf_counter()
         if remaining <= 0:
             break
-        has_fallback = idx < len(candidate_models) - 1
-        attempt_timeout = min(remaining, remaining * 0.65) if has_fallback else remaining
+
+        has_fallback = any(p not in skip_providers for p, _ in candidates[idx + 1 :])
+        if has_fallback:
+            attempt_timeout = min(remaining * 0.65, 25.0) if turn_timeout_sec >= 25.0 else remaining * 0.65
+        else:
+            attempt_timeout = remaining
         llm_timeout = max(0.5, min(DEFAULT_LLM_TIMEOUT_SEC, attempt_timeout))
 
-        agent, artifacts = create_clarafin_agent_and_artifacts(
-            db=db,
-            api_key=api_key,
-            model_name=candidate_model,
-            timeout_sec=llm_timeout,
-        )
-        if idx > 0:
-            step_title = (
-                f"Mencoba ulang dengan {candidate_model}"
-                if candidate_model == candidate_models[0]
-                else f"Fallback ke {candidate_model}"
-            )
+        factory_kwargs: dict[str, Any] = {
+            "db": db,
+            "api_key": effective_keys[candidate_provider],
+            "model_name": candidate_model,
+            "timeout_sec": llm_timeout,
+        }
+        if candidate_provider != "google":
+            factory_kwargs["provider"] = candidate_provider
+
+        agent, artifacts = create_clarafin_agent_and_artifacts(**factory_kwargs)
+        if failure_notes:
+            prov_label = PROVIDER_CONFIGS.get(candidate_provider, {}).get("label", candidate_provider)
+            reason_summary = "; ".join(failure_notes[-2:])
             artifacts["thinking_steps"].append({
                 "step_number": len(artifacts["thinking_steps"]) + 1,
-                "title": step_title,
-                "detail": f"Percobaan awal pada {candidate_models[0]} mengalami gangguan/timeout; dilanjutkan otomatis.",
+                "title": f"Fallback ke {prov_label} ({candidate_model})",
+                "detail": reason_summary,
                 "status": "completed",
             })
 
+        windowed_msgs = _build_windowed_messages(chat_history, user_prompt, candidate_provider)
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clarafin-turn")
         future = executor.submit(agent.invoke, {"messages": windowed_msgs}, {"recursion_limit": 10})
         try:
@@ -1940,12 +2003,17 @@ def run_clarafin_turn(
                 "is_prefiltered": False,
                 "quota_cost": 1,
                 "elapsed_sec": round(time.perf_counter() - started, 2),
+                "provider_used": candidate_provider,
                 "model_used": candidate_model,
+                "fallback_reason": "; ".join(failure_notes),
                 "artifacts": artifacts,
                 "card_states": {},
             }
         except FuturesTimeoutError as exc:
             future.cancel()
+            if cooldowns is not None:
+                record_provider_cooldown(cooldowns, candidate_provider, candidate_model, "transient")
+            failure_notes.append(f"{candidate_provider}/{candidate_model}: {_ERROR_KIND_LABELS['transient']}")
             last_exc = TimeoutError(
                 f"Permintaan ke Clarafin AI melebihi batas waktu ({int(turn_timeout_sec)} detik). Silakan coba kirim ulang."
             )
@@ -1954,16 +2022,26 @@ def run_clarafin_turn(
                 raise last_exc from exc
         except Exception as exc:
             last_exc = exc
-            if not (has_fallback and _is_transient_llm_error(exc)):
+            err_kind = classify_llm_error(exc, provider=candidate_provider)
+            if cooldowns is not None:
+                record_provider_cooldown(cooldowns, candidate_provider, candidate_model, err_kind)
+            label = _ERROR_KIND_LABELS.get(err_kind, str(exc))
+            failure_notes.append(f"{candidate_provider}/{candidate_model}: {label}")
+            if err_kind in ("auth_or_quota", "org_rate_limit"):
+                skip_providers.add(candidate_provider)
+            has_more_after_skip = any(p not in skip_providers for p, _ in candidates[idx + 1 :])
+            if err_kind == "fatal_local" or not has_more_after_skip:
                 raise
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
     if isinstance(last_exc, TimeoutError):
         raise last_exc
+    if last_exc is not None:
+        raise last_exc
     raise TimeoutError(
         f"Permintaan ke Clarafin AI melebihi batas waktu ({int(turn_timeout_sec)} detik). Silakan coba kirim ulang."
-    ) from last_exc
+    )
 
 
 # ---------------------------------------------------------------------------

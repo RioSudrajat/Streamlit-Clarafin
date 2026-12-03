@@ -384,3 +384,113 @@ def test_cooldown_filtering_and_graceful_last_resort():
     chain_all_cooled = ds132.build_fallback_chain("groq", "openai/gpt-oss-120b", keys, cooldowns=cooldowns, now=now + 20.0)
     assert len(chain_all_cooled) >= 1
     assert chain_all_cooled[0] == ("google", "gemini-3.5-flash-lite")
+
+
+def test_run_clarafin_turn_cross_provider_fallback_and_windowing(monkeypatch):
+    calls: list[tuple[str, str, int, int]] = []
+
+    class FakeAgent:
+        def __init__(self, provider: str, model_name: str):
+            self.provider = provider
+            self.model_name = model_name
+
+        def invoke(self, payload, *_args, **_kwargs):
+            msgs = payload["messages"]
+            max_hist_len = max((len(m.content) for m in msgs[:-1]), default=0)
+            calls.append((self.provider, self.model_name, len(msgs), max_hist_len))
+            if self.provider == "xai":
+                raise RuntimeError("401 Invalid API key")
+            if self.provider == "groq":
+                raise RuntimeError("429 Too Many Requests: Rate limit reached on TPM")
+            return {"messages": [ds132.AIMessage(content="Berhasil diproses oleh Gemini.")]}
+
+    def fake_factory(*, db, api_key, model_name, timeout_sec=None, provider=None):
+        prov = ds132.infer_model_provider(model_name, provider)
+        return FakeAgent(prov, model_name), {"thinking_steps": []}
+
+    monkeypatch.setattr(ds132, "create_clarafin_agent_and_artifacts", fake_factory)
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    long_history = [{"role": "User" if i % 2 == 0 else "AI", "text": "x" * 900} for i in range(12)]
+    cooldowns: dict[str, float] = {}
+
+    res_groq = ds132.run_clarafin_turn(
+        "bagaimana strategi dana darurat?",
+        long_history,
+        db,
+        provider="groq",
+        model_name="openai/gpt-oss-120b",
+        provider_keys={"xai": "ok-xai", "groq": "ok-groq", "google": "ok-google"},
+        cooldowns=cooldowns,
+        turn_timeout_sec=10.0,
+    )
+
+    # Skips remaining Groq siblings on org TPM 429 and falls back to Google (higher priority than xAI)
+    assert [c[0] for c in calls] == ["groq", "google"]
+    # Groq receives trimmed 6-msg history (+1 current = 7) capped at 600 chars; Google receives 10 (+1 = 11)
+    assert calls[0][2] == 7 and calls[0][3] <= 600
+    assert calls[1][2] == 11 and calls[1][3] == 900
+    assert res_groq["provider_used"] == "google"
+    assert res_groq["model_used"] == "gemini-3.5-flash-lite"
+    assert res_groq["fallback_reason"]
+
+    # Also verify xAI 401 auth error skips remaining xAI siblings and jumps straight to Google
+    calls.clear()
+    res_xai = ds132.run_clarafin_turn(
+        "bagaimana strategi dana darurat?",
+        long_history,
+        db,
+        provider="xai",
+        model_name="grok-4.3",
+        provider_keys={"xai": "bad-xai", "groq": "ok-groq", "google": "ok-google"},
+        cooldowns={},
+        turn_timeout_sec=10.0,
+    )
+    assert [c[0] for c in calls] == ["xai", "google"]
+    assert res_xai["provider_used"] == "google"
+
+
+def test_run_clarafin_turn_missing_keys_and_tool_error_fallback(monkeypatch):
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    try:
+        ds132.run_clarafin_turn(
+            "cek saldo BCA",
+            [],
+            db,
+            provider="groq",
+            model_name="openai/gpt-oss-120b",
+            provider_keys={"google": "", "groq": "", "xai": ""},
+        )
+        assert False, "Expected RuntimeError when all provider keys are empty"
+    except RuntimeError as exc:
+        assert "api key" in str(exc).lower()
+
+    tried: list[str] = []
+
+    class ToolErrAgent:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+        def invoke(self, *_args, **_kwargs):
+            tried.append(self.model_name)
+            if self.model_name == "openai/gpt-oss-120b":
+                raise RuntimeError("tool_use_failed: Failed to call a function")
+            return {"messages": [ds132.AIMessage(content="Saldo BCA aman.")]}
+
+    monkeypatch.setattr(
+        ds132,
+        "create_clarafin_agent_and_artifacts",
+        lambda *, db, api_key, model_name, timeout_sec=None, provider=None: (ToolErrAgent(model_name), {"thinking_steps": []}),
+    )
+    res = ds132.run_clarafin_turn(
+        "cek saldo BCA",
+        [],
+        db,
+        provider="groq",
+        model_name="openai/gpt-oss-120b",
+        provider_keys={"google": "", "groq": "gsk_ok", "xai": ""},
+        turn_timeout_sec=5.0,
+    )
+    assert tried == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    assert res["provider_used"] == "groq"
+    assert res["model_used"] == "qwen/qwen3.8-27b"
+
