@@ -79,7 +79,7 @@ sequenceDiagram
     participant UI as Streamlit UI (main)
     participant Pre as match_pure_greeting
     participant Orch as run_clarafin_turn
-    participant Agent as LangChain Agent + Gemini
+    participant Agent as LangChain Agent (Gemini / Groq / xAI)
     participant Tools as Clarafin @tool & Engine
     participant DB as clarafin_db (session_state)
 
@@ -149,7 +149,8 @@ Saat user mengetik *"abis makan 45rb pake bank jago"* tetapi `Bank Jago` belum a
 - `load_env_file(env_path)` — Memuat `GEMINI_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY` dari `.env` ke `os.environ`.
 - `resolve_provider_api_keys(session_keys)` — Menggabungkan key dari input sesi sidebar dengan `.env` tanpa menimpa disk.
 - `fetch_provider_models(provider, api_key, timeout_sec=5.0)` — Memuat model chat aktif dari `/models` Groq atau xAI dan menyaring model non-chat (`whisper`, `safeguard`, `image`, `video`).
-- `classify_llm_error(exc, provider)` & `build_fallback_chain(...)` — Mengklasifikasikan galat (`auth_or_quota`, `org_rate_limit`, `model_rate_or_payload`, `transient`, `model_or_tool_error`) serta membangun rantai fallback dengan cooldown (`google -> groq -> xai`).
+- `classify_llm_error(exc, provider)`, `build_fallback_chain(...)`, & `clear_provider_cooldowns(...)` — Mengklasifikasikan galat (`auth_or_quota`, `org_rate_limit`, `model_rate_or_payload`, `transient`, `model_or_tool_error`), membangun rantai fallback terikat (maks 2 model per provider, `google -> groq -> xai`), serta mereset cooldown saat API key diubah di UI.
+- `_merge_transaction_draft(...)`, `_build_draft_history_note(...)`, & `recover_and_strip_leaked_tool_calls(...)` — Menggabungkan draf transaksi jika dipanggil beberapa kali dalam 1 giliran, memberi catatan status draf pada riwayat chat agar tidak terulang, serta mengeksekusi & membersihkan sintaks tool yang bocor ke teks balasan model open-weight.
 - `parse_indonesian_amount(value)` — Mengonversi slang nominal Rupiah (`25k`, `45rb`, `1,5jt`, `goceng`, `ceban`, `gocap`, `cepek`) menjadi bilangan bulat `int`.
 - `normalize_canonical_category(raw_category, tx_type, context_hint)` — Memetakan kata kunci bebas ke tipe (`income` / `expense` / `transfer`) dan kategori kanonik Clarafin.
 - `format_idr(amount)` & `normalize_narrative_idr(text)` — Memformat seluruh nominal ke `Rp X.XXX` (tanpa `,00`) dan membersihkan karakter em dash (`—`).
@@ -166,7 +167,7 @@ Saat user mengetik *"abis makan 45rb pake bank jago"* tetapi `Bank Jago` belum a
 ├── tests/
 │   └── test_clarafin.py     # Unit test & regression test (parsing slang, tools, timeout & fallback)
 ├── requirements.txt         # Dependensi Python proyek
-├── .env.example             # Template konfigurasi environment variable (GEMINI_API_KEY)
+├── .env.example             # Template environment variable (GEMINI_API_KEY, GROQ_API_KEY, XAI_API_KEY)
 ├── .gitignore               # Mengecualikan .env, .venv, __pycache__, dan cache lokal
 ├── ds13.docx                # Lembar kerja Pertemuan 13 (kelompok Campur Aduk)
 ├── Langchain.ipynb          # Notebook referensi LangChain kelas
