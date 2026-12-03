@@ -1,0 +1,297 @@
+from datetime import date
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import ds132
+
+
+def test_format_idr_and_sanitize_no_em_dash():
+    assert ds132.format_idr(25000) == "Rp 25.000"
+    assert ds132.format_idr(10320000) == "Rp 10.320.000"
+    assert ds132.format_idr(-45000) == "-Rp 45.000"
+    assert "\u2014" not in ds132.sanitize_no_em_dash("Halo \u2014 ini contoh teks")
+
+
+def test_parse_indonesian_slang_amounts():
+    assert ds132.parse_indonesian_amount("25k") == 25000
+    assert ds132.parse_indonesian_amount("28rb") == 28000
+    assert ds132.parse_indonesian_amount("1,5jt") == 1500000
+    assert ds132.parse_indonesian_amount("8.5 jt") == 8500000
+    assert ds132.parse_indonesian_amount("goceng") == 5000
+    assert ds132.parse_indonesian_amount("gocap") == 50000
+    assert ds132.parse_indonesian_amount("cepek") == 100000
+    assert ds132.parse_indonesian_amount("Rp 385.000") == 385000
+
+
+def test_match_pure_greeting_prefilter():
+    assert ds132.match_pure_greeting("Halo Clarafin!") is not None
+    assert ds132.match_pure_greeting("selamat pagi kak") is not None
+    assert ds132.match_pure_greeting("kamu bisa bantu apa aja?") is not None
+    assert ds132.match_pure_greeting("terima kasih banyak") is not None
+
+    assert ds132.match_pure_greeting("berapa saldo BCA aku?") is None
+    assert ds132.match_pure_greeting("kopi kenangan 25rb pake gopay") is None
+    assert ds132.match_pure_greeting("cicilan paylaterku 40% dari gaji") is None
+    assert ds132.match_pure_greeting("halo, tolong cek pengeluaran kopi") is None
+
+
+def test_canonical_category_mapper():
+    coffee = ds132.normalize_canonical_category("kopi", "expense", "Kopi Kenangan")
+    assert coffee["canonical_category"] == "Food & Beverage \u2022 Coffee Shop"
+    assert coffee["canonical_main_category"] == "Food & Beverage"
+
+    parking = ds132.normalize_canonical_category("parkir", "expense", "Parkir motor")
+    assert parking["canonical_category"] == "Transportation \u2022 Parking & Toll"
+
+    salary = ds132.normalize_canonical_category("gaji", "income", "Gaji bulanan")
+    assert salary["canonical_category"] == "Income \u2022 Salary"
+    assert salary["type"] == "income"
+
+    wifi = ds132.normalize_canonical_category("", "expense", "Tagihan WiFi IndiHome")
+    assert wifi["canonical_category"] == "Bills & Utilities \u2022 Internet & Wi-Fi"
+
+    transfer = ds132.normalize_canonical_category("transfer", "transfer", "Topup GoPay")
+    assert transfer["canonical_category"] == "Transfer"
+    assert transfer["type"] == "transfer"
+
+
+def test_prerequisite_wallet_check_and_confirmation_flow():
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    initial_bca = next(w["balance_idr"] for w in db["wallets"] if w["name"] == "BCA")
+
+    # Missing wallet ("Bank Jago") withholds transaction_draft
+    missing_res = ds132.tool_check_and_prepare_transaction(
+        db,
+        items=[{"title": "Makan Siang", "amount_idr": 45000, "type": "expense", "raw_category": "makan"}],
+        default_wallet_hint="bank jago",
+    )
+    assert missing_res["status"] == "missing_wallet"
+    assert missing_res["transaction_draft"] is None
+    assert missing_res["wallet_creation_draft"]["institution_id"] == "jago"
+    assert missing_res["wallet_creation_draft"]["institution_name"] == "Bank Jago"
+
+    # Creating wallet unlocks the pending transaction draft
+    unlocked = ds132.confirm_create_wallet_and_unlock_tx(
+        db,
+        missing_res["wallet_creation_draft"],
+        initial_balance_idr=500000,
+    )
+    assert unlocked["status"] == "ready"
+    assert unlocked["transaction_draft"]["total_amount_idr"] == 45000
+    assert unlocked["transaction_draft"]["items"][0]["wallet_name"] == "Bank Jago"
+
+    # Confirming transaction deducts wallet balance
+    ds132.confirm_transaction_draft(db, unlocked["transaction_draft"])
+    jago = next(w for w in db["wallets"] if w["name"] == "Bank Jago")
+    assert jago["balance_idr"] == 455000
+
+    # Existing wallet flow: multi-item via GoPay + Transfer from BCA
+    ready_res = ds132.tool_check_and_prepare_transaction(
+        db,
+        items=[
+            {"title": "Kopi Kenangan", "amount_idr": 25000, "type": "expense", "raw_category": "kopi"},
+            {"title": "Parkir", "amount_idr": 5000, "type": "expense", "raw_category": "parkir"},
+        ],
+        default_wallet_hint="gopay",
+    )
+    assert ready_res["status"] == "ready"
+    assert ready_res["transaction_draft"]["total_amount_idr"] == 30000
+    assert ready_res["transaction_draft"]["item_count"] == 2
+    assert len(db["wallets"]) == 4  # BCA unchanged
+    assert next(w["balance_idr"] for w in db["wallets"] if w["name"] == "BCA") == initial_bca
+
+
+def test_cashflow_summary_money_flow_and_coffee_breakdown():
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+
+    flow = ds132.tool_get_cashflow_summary(
+        db,
+        period="last_month",
+        group_by="income_to_expense_flow",
+        today=date(2026, 11, 27),
+    )
+    assert flow["total_income_idr"] > 0
+    assert flow["total_expense_idr"] > 0
+    assert flow["net_cashflow_idr"] == flow["total_income_idr"] - flow["total_expense_idr"]
+    assert len(flow["expense_categories"]) > 0
+
+    coffee = ds132.tool_get_cashflow_summary(
+        db,
+        period="last_month",
+        group_by="merchant",
+        keyword_filter="kopi",
+        today=date(2026, 11, 27),
+    )
+    assert coffee["total_amount_idr"] == 412000
+    assert coffee["transaction_count"] == 4
+    merchants = {r["merchant"] for r in coffee["rows"]}
+    assert {"Kopi Kenangan", "Fore Coffee", "Starbucks", "Kopi Tuku"}.issubset(merchants)
+
+
+def test_planning_drafts_and_confirmations():
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+
+    goal_draft = ds132.tool_propose_goal_draft(
+        db,
+        title="Dana Nikah",
+        target_amount_idr=60000000,
+        months=12,
+        priority="urgent",
+    )
+    assert goal_draft["monthly_saving_estimate_idr"] == 5000000
+    ds132.confirm_goal_draft(db, goal_draft)
+    assert any(g["title"] == "Dana Nikah" for g in db["goals"])
+
+    budget_draft = ds132.tool_propose_budget_draft(
+        db,
+        category="makan",
+        limit_amount_idr=1800000,
+        today=date(2026, 11, 27),
+    )
+    assert budget_draft["category"] == "Food & Beverage"
+    assert budget_draft["is_update"] is True
+    ds132.confirm_budget_draft(db, budget_draft)
+    assert next(b["limit_amount_idr"] for b in db["budgets"] if b["category"] == "Food & Beverage") == 1800000
+
+    bill_draft = ds132.tool_propose_bill_draft(
+        title="Wi-Fi IndiHome",
+        amount_idr=385000,
+        due_day=20,
+        category="wifi",
+        today=date(2026, 11, 27),
+    )
+    assert bill_draft["canonical_category"] == "Bills & Utilities \u2022 Internet & Wi-Fi"
+    assert bill_draft["next_due_date"] == "2026-12-20"
+    ds132.confirm_bill_draft(db, bill_draft)
+    assert any(b["title"] == "Wi-Fi IndiHome" for b in db["bills"])
+
+
+def test_match_experts_and_package_context_first():
+    couple_match = ds132.tool_match_experts_and_package(
+        target="couple",
+        main_topic="house_wedding",
+        specific_tags=["budget_nikah"],
+        user_goal_summary="Persiapan rekening pasutri sebelum nikah",
+    )
+    assert couple_match["recommended_package"]["package_code"] == "couple_pre_marriage"
+    consultant_ids = [c["consultant_id"] for c in couple_match["consultants"]]
+    assert 1 <= len(consultant_ids) <= 3
+    assert any(cid in ("c1", "c5") for cid in consultant_ids)
+
+    umkm_match = ds132.tool_match_experts_and_package(
+        target="business",
+        main_topic="sme",
+        specific_tags=["pajak_umkm", "kas_bisnis"],
+        user_goal_summary="Pajak UMKM 0,5% dan pisahkan kas usaha",
+    )
+    assert umkm_match["recommended_package"]["package_code"] == "umkm_medium"
+    umkm_ids = [c["consultant_id"] for c in umkm_match["consultants"]]
+    assert any(cid in ("c2", "c6") for cid in umkm_ids)
+
+
+def test_extract_text_from_message_handles_string_and_blocks():
+    assert ds132.extract_text_from_message("Halo") == "Halo"
+    assert ds132.extract_text_from_message([{"type": "text", "text": "Baris 1"}, {"type": "text", "text": "Baris 2"}]) == "Baris 1\nBaris 2"
+
+
+def test_llm_client_has_bounded_timeout_and_retries():
+    llm = ds132.build_chat_llm(api_key="dummy-key-for-config-check")
+    assert llm.timeout is not None and llm.timeout <= 35.0
+    assert llm.max_retries <= 2
+    httpx_timeout = llm.client._api_client._httpx_client.timeout
+    assert httpx_timeout.connect is not None
+    assert httpx_timeout.read is not None
+
+    llm_35 = ds132.build_chat_llm(api_key="dummy-key-for-config-check", model_name="gemini-3.5-flash-lite")
+    assert llm_35.temperature is None
+    assert llm_35.timeout is not None and llm_35.timeout <= 35.0
+
+    # Gemini rejects X-Server-Timeout < 10s, so server timeout must stay >= 10s while client read timeout honors short bounds.
+    llm_short = ds132.build_chat_llm(api_key="dummy-key-for-config-check", model_name="gemini-3.5-flash-lite", timeout_sec=3.0)
+    assert llm_short.timeout >= 10.0
+    assert llm_short.client._api_client._httpx_client.timeout.read == 3.0
+    assert ds132._is_transient_llm_error(RuntimeError("[Errno 101] Network is unreachable")) is True
+
+
+def test_run_bounded_web_search_does_not_block_past_timeout():
+    import time
+
+    def hung_search(_query: str):
+        time.sleep(5.0)
+        return [{"title": "late", "href": "https://example.com", "body": "late"}]
+
+    t0 = time.perf_counter()
+    ok, text = ds132.run_bounded_web_search("kurs rupiah", timeout_sec=0.25, search_fn=hung_search)
+    elapsed = time.perf_counter() - t0
+    assert ok is False
+    assert elapsed < 1.2
+    assert "tidak tersedia" in text.lower() or "prinsip umum" in text.lower()
+
+
+def test_run_clarafin_turn_respects_wall_clock_deadline(monkeypatch):
+    import time
+
+    class HungAgent:
+        def invoke(self, *_args, **_kwargs):
+            time.sleep(5.0)
+            return {"messages": [ds132.AIMessage(content="terlambat")]}
+
+    monkeypatch.setattr(
+        ds132,
+        "create_clarafin_agent_and_artifacts",
+        lambda **kwargs: (HungAgent(), {"thinking_steps": []}),
+    )
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+
+    t0 = time.perf_counter()
+    try:
+        ds132.run_clarafin_turn(
+            "bagaimana cara mengatur keuangan saat kurs menurun?",
+            [],
+            db,
+            api_key="dummy-key",
+            turn_timeout_sec=0.3,
+        )
+        assert False, "Expected TimeoutError when agent hangs"
+    except TimeoutError as exc:
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 1.2
+        assert "batas waktu" in str(exc).lower()
+
+
+def test_run_clarafin_turn_falls_back_on_deadline_exceeded(monkeypatch):
+    models_called: list[str] = []
+
+    class FakeAgent:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+        def invoke(self, *_args, **_kwargs):
+            models_called.append(self.model_name)
+            if self.model_name == "gemini-3.1-flash-lite":
+                raise RuntimeError("504 DEADLINE_EXCEEDED. {'error': {'code': 504, 'message': 'Deadline expired'}}")
+            return {"messages": [ds132.AIMessage(content="Fokuskan dana darurat dan diversifikasi aset secara bertahap.")]}
+
+    def fake_factory(*, db, api_key, model_name, timeout_sec=None):
+        return FakeAgent(model_name), {"thinking_steps": []}
+
+    monkeypatch.setattr(ds132, "create_clarafin_agent_and_artifacts", fake_factory)
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+
+    res = ds132.run_clarafin_turn(
+        "bagaimana cara mengatur keuangan dengan keadaan kurs indonesia sedang menurun?",
+        [],
+        db,
+        api_key="dummy-key",
+        model_name="gemini-3.1-flash-lite",
+        turn_timeout_sec=5.0,
+    )
+
+    assert models_called == ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    assert "dana darurat" in res["text"].lower()
+    assert res["model_used"] == "gemini-3.5-flash-lite"
+    assert any("fallback" in step["title"].lower() for step in res["artifacts"]["thinking_steps"])
+
+
