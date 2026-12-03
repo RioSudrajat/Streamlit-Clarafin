@@ -1,6 +1,6 @@
-# Clarafin AI — Streamlit Financial Co-Pilot
+# Clarafin AI — Streamlit Multi-Provider Financial Co-Pilot
 
-Implementasi chatbot AI domain **keuangan personal & konsultasi finansial bersertifikat** menggunakan **Streamlit**, **LangChain (`create_agent`)**, dan **Google Gemini** (`langchain-google-genai`). Proyek ini merupakan adaptasi domain keuangan dari lembar kerja Pertemuan 13 (`ds132.py`) yang mengacu pada arsitektur **Clarafin AI**.
+Implementasi chatbot AI domain **keuangan personal & konsultasi finansial bersertifikat** menggunakan **Streamlit**, **LangChain (`create_agent`)**, dan **Multi-Provider LLM** (**Google Gemini**, **Groq Free Tier**, dan **xAI Grok**). Proyek ini merupakan adaptasi domain keuangan dari lembar kerja Pertemuan 13 (`ds132.py`) yang mengacu pada arsitektur **Clarafin AI**.
 
 - **Kelompok:** Campur Aduk (Rio, Salma, Salwa)
 - **Aplikasi Utama:** `ds132.py`
@@ -20,22 +20,24 @@ Implementasi chatbot AI domain **keuangan personal & konsultasi finansial berser
    - Menyusun draf interaktif **Goal Tabungan**, **Batas Budget Kategori**, dan **Pengingat Tagihan Rutin** yang baru masuk ke ledger saat user menekan tombol konfirmasi.
 5. **Edukasi Netral & Pencocokan Konsultan (`match_experts_and_package`)**
    - Memberikan arahan finansial secara netral (tanpa mendikte merek/produk investasi) lalu mencocokkan masalah user dengan **15 paket resmi Clarafin** dan **1–3 dari 6 konsultan bersertifikat** (`CFP®`, `CFA®`, `QWP®`, `AWP®`, `CPA`, `BKP`, `AEPP®`).
-6. **Ketahanan Timeout, Retry/Fallback Otomatis & Web Search Non-Blocking**
-   - Sapaan ringan dijawab deterministik (`0` kuota AI), panggilan LLM dan pencarian web `DDGS` dibatasi deadline ketat agar aplikasi tidak pernah *hang*, serta didukung fallback model otomatis jika terjadi galat transien (`503`, `504`, `ReadTimeout`).
+6. **Multi-Provider LLM & Best-Practice Fallback Otomatis (`Google Gemini`, `Groq`, `xAI Grok`)**
+   - Sapaan ringan dijawab deterministik (`0` kuota AI). Pengguna bebas memilih model dari **Google Gemini**, **Groq (Gratis: GPT-OSS, Qwen, Muse, dll.)**, atau **xAI Grok**, memasukkan **Custom Model ID**, maupun memuat daftar model live dari `/models`.
+   - Jika model pilihan terkena rate limit (`429` / `8.000 TPM` Groq), kuota/auth error (`401`/`403`/`RPD`), timeout (`503`/`504`/`ReadTimeout`), atau `tool_use_failed`, `run_clarafin_turn` melakukan cooldown sesi & fallback berantai lintas provider yang API key-nya aktif.
 
 ---
 
 ## Arsitektur Sistem
 
-Aplikasi dibangun dengan pendekatan **4 lapis** dalam satu modul terstruktur (`ds132.py`) dengan penyimpanan in-memory di `st.session_state["clarafin_db"]`:
+Aplikasi dibangun dengan pendekatan **multi-lapis** dalam satu modul terstruktur (`ds132.py`) dengan penyimpanan in-memory di `st.session_state["clarafin_db"]`:
 
 ```mermaid
 flowchart TD
-    UI["Lapisan UI Streamlit<br/>main, Sidebar Saldo & Kuota, _render_analytical_cards, _render_action_cards"]
+    UI["Lapisan UI Streamlit<br/>main, Filter Provider/Model, Custom Model, Live Refresh, Session API Keys"]
     PRE["Deterministic Pre-Filter<br/>match_pure_greeting (0 Kuota AI)"]
-    ORCH["Turn Orchestrator<br/>run_clarafin_turn (Timeout 60 dtk, History Window 10 pesan, Retry/Fallback)"]
+    ORCH["Turn Orchestrator & Fallback<br/>run_clarafin_turn, build_fallback_chain, Cooldown Tracker (Timeout 60 dtk)"]
+    CLASS["Error Classifier<br/>classify_llm_error (auth_or_quota, org_rate_limit, transient, model_or_tool_error)"]
     AGENT["LangChain Agent<br/>create_clarafin_agent_and_artifacts (create_agent + recursion_limit 10)"]
-    LLM["Google Gemini LLM<br/>build_chat_llm (default gemini-3.5-flash-lite, timeout 20 dtk, server min 10 dtk)"]
+    LLM["Multi-Provider LLM Factory (build_chat_llm)<br/>ChatGoogleGenerativeAI | ChatGroq | ChatXAI"]
     TOOLS["9 LangChain @tool<br/>Validasi, Agregasi, Draft Proposal, Expert Matching, Web Search"]
     ENGINE["Engine Deterministik & Katalog<br/>parse_indonesian_amount, normalize_canonical_category, tool_*, confirm_*"]
     STATE["Session State Ledger<br/>clarafin_db: wallets, transactions, budgets, goals, bills"]
@@ -43,12 +45,14 @@ flowchart TD
     UI -->|"Input User / Quick Prompt"| PRE
     PRE -->|"Sapaan murni / tanya fitur"| UI
     PRE -->|"Pertanyaan / aksi finansial"| ORCH
-    ORCH --> AGENT
+    ORCH -->|"Windowing adaptif per provider"| AGENT
     AGENT <-->|"Reasoning & Function Calling"| LLM
     AGENT -->|"Panggil Tool"| TOOLS
     TOOLS --> ENGINE
     ENGINE -->|"Read-only / Siapkan Draft"| STATE
     TOOLS -->|"Kumpulkan artifacts per turn"| UI
+    ORCH -->|"Jika error/limit"| CLASS
+    CLASS -->|"Cooldown & lompat ke kandidat aktif berikut"| ORCH
     UI -->|"Klik tombol Konfirmasi User"| ENGINE
     ENGINE -->|"Mutasi Saldo & Simpan Record (0 Kuota)"| STATE
 ```
@@ -57,9 +61,9 @@ flowchart TD
 
 | Lapisan | Komponen Kunci | Tanggung Jawab |
 | :--- | :--- | :--- |
-| **UI & Rendering** | `main()`, `_init_session_state()`, `_inject_clarafin_styles()`, `_render_analytical_cards()`, `_render_action_cards()` | Menampilkan chat, sidebar kuota AI (`Free`, `Pro Bulanan`, `Unlimited`), pilihan model Gemini, ringkasan dompet/budget/goal/tagihan, *thinking steps*, grafik `st.bar_chart`, `st.dataframe`, serta tombol konfirmasi interaktif. |
-| **Orkestrasi & Ketahanan** | `match_pure_greeting()`, `run_clarafin_turn()`, `_is_transient_llm_error()` | Menyaring sapaan ringan tanpa memanggil API, membatasi riwayat percakapan (10 pesan terakhir, maks 1.000 karakter/pesan), mengeksekusi `agent.invoke` dalam `ThreadPoolExecutor` (`turn_timeout_sec=60.0`), dan melakukan retry/fallback otomatis ke `FALLBACK_MODEL_NAME` (`gemini-3.5-flash-lite`) saat terjadi `504 DEADLINE_EXCEEDED`, `503 UNAVAILABLE`, `ReadTimeout`, `ConnectError`, atau `TimeoutError`. |
-| **LLM & System Prompt** | `build_chat_llm()`, `build_clarafin_system_prompt()`, `extract_text_from_message()`, `normalize_narrative_idr()` | Mengatur `ChatGoogleGenerativeAI` dengan `timeout` server minimal `10.0` detik (menghindari penolakan `400 INVALID_ARGUMENT`), `client_args={"timeout": float(timeout_sec)}` pada `httpx`, `max_retries=1`, aturan format nominal bulat `Rp X.XXX`, serta larangan halusinasi angka & merek investasi. |
+| **UI & Rendering** | `main()`, `_init_session_state()`, `_build_sidebar_model_options()`, `_render_ai_message()`, `_render_analytical_cards()`, `_render_action_cards()` | Menampilkan chat, sidebar kuota AI, pemilih **Provider + Model** (termasuk `Custom Model ID`, tombol `Muat Model Live`, dan input password API key sesi yang tidak ditulis ke disk), badge model/alasan fallback, grafik `st.bar_chart`, `st.dataframe`, serta tombol konfirmasi interaktif. |
+| **Orkestrasi & Ketahanan** | `match_pure_greeting()`, `build_fallback_chain()`, `classify_llm_error()`, `record_provider_cooldown()`, `run_clarafin_turn()` | Menyaring sapaan ringan tanpa memanggil API, menyaring kandidat fallback hanya untuk provider yang API key-nya terisi, membatasi riwayat percakapan secara adaptif (`6` pesan x `600` karakter untuk Groq `8K TPM`, `10` x `1.000` untuk Gemini/xAI), dan melompat otomatis saat galat auth/limit/timeout/tool-call. |
+| **LLM Factory & Live Discovery** | `PROVIDER_CONFIGS`, `DEFAULT_MODEL_CATALOG`, `build_chat_llm()`, `fetch_provider_models()`, `resolve_provider_api_keys()` | Menginisialisasi `ChatGoogleGenerativeAI` (server `timeout >= 10s`), `ChatGroq`, atau `ChatXAI` dengan `max_retries=1` dan timeout terikat, serta mendukung pengambilan daftar model chat aktif dari `/openai/v1/models` (Groq) dan `/v1/models` (xAI). |
 | **Tools & Engine Deterministik** | `create_clarafin_agent_and_artifacts()`, `tool_*`, `confirm_*`, `run_bounded_web_search()` | Menyediakan 9 `@tool` untuk agen, mengisi `artifacts` per turn untuk dirender UI, membatasi pencarian web `DDGS` ke `4.0` detik secara non-blocking, dan memisahkan tahap *drafting* (AI) dari *commit/mutasi* (klik tombol user). |
 | **Data & Katalog** | `create_default_clarafin_db()`, `CLARAFIN_CATALOG_PACKAGES`, `CLARAFIN_CONSULTANTS` | Menyimpan portofolio demo (3 dompet awal: `BCA`, `GoPay`, `Cash`; transaksi bulan lalu & berjalan; 3 budget; 1 goal; 2 tagihan rutin) serta 15 paket layanan dan 6 profil konsultan. |
 
@@ -84,10 +88,10 @@ sequenceDiagram
     alt Sapaan murni
         Pre-->>UI: Balas deterministik (quota_cost = 0)
     else Butuh penalaran AI
-        UI->>Orch: Kirim prompt + 10 riwayat terakhir + api_key
+        UI->>Orch: Kirim prompt + model/provider terpilih + provider_keys + cooldowns
         Orch->>Agent: agent.invoke(..., recursion_limit=10) dalam ThreadPoolExecutor (60 dtk)
-        opt Error transien / Timeout (503, 504, ReadTimeout, ConnectError)
-            Orch->>Agent: Retry / fallback otomatis ke gemini-3.5-flash-lite
+        opt Error / Rate Limit (429 TPM, 401/403 Auth, 503/504 Timeout, tool_use_failed)
+            Orch->>Agent: Catat cooldown & fallback berantai ke model/provider aktif berikut
         end
         loop Tool Calling
             Agent->>Tools: Panggil @tool sesuai konteks
@@ -142,12 +146,15 @@ Saat user mengetik *"abis makan 45rb pake bank jago"* tetapi `Bank Jago` belum a
 
 ### C. Utilitas Parsing, Normalisasi & Orkestrasi Penting
 
-- `load_env_file(env_path)` — Memuat `GEMINI_API_KEY` dari file `.env` ke `os.environ`.
+- `load_env_file(env_path)` — Memuat `GEMINI_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY` dari `.env` ke `os.environ`.
+- `resolve_provider_api_keys(session_keys)` — Menggabungkan key dari input sesi sidebar dengan `.env` tanpa menimpa disk.
+- `fetch_provider_models(provider, api_key, timeout_sec=5.0)` — Memuat model chat aktif dari `/models` Groq atau xAI dan menyaring model non-chat (`whisper`, `safeguard`, `image`, `video`).
+- `classify_llm_error(exc, provider)` & `build_fallback_chain(...)` — Mengklasifikasikan galat (`auth_or_quota`, `org_rate_limit`, `model_rate_or_payload`, `transient`, `model_or_tool_error`) serta membangun rantai fallback dengan cooldown (`google -> groq -> xai`).
 - `parse_indonesian_amount(value)` — Mengonversi slang nominal Rupiah (`25k`, `45rb`, `1,5jt`, `goceng`, `ceban`, `gocap`, `cepek`) menjadi bilangan bulat `int`.
 - `normalize_canonical_category(raw_category, tx_type, context_hint)` — Memetakan kata kunci bebas ke tipe (`income` / `expense` / `transfer`) dan kategori kanonik Clarafin.
 - `format_idr(amount)` & `normalize_narrative_idr(text)` — Memformat seluruh nominal ke `Rp X.XXX` (tanpa `,00`) dan membersihkan karakter em dash (`—`).
-- `build_chat_llm(api_key, model_name, timeout_sec=20.0, max_retries=1)` — Inisialisasi `ChatGoogleGenerativeAI` dengan batas timeout client & server yang aman.
-- `run_clarafin_turn(user_prompt, chat_history, db, api_key, model_name, turn_timeout_sec=60.0)` — Entry point eksekusi 1 giliran percakapan lengkap dengan deadline dan fallback model otomatis.
+- `build_chat_llm(api_key, model_name, timeout_sec=20.0, max_retries=1, provider=None)` — Factory adapter native `ChatGoogleGenerativeAI`, `ChatGroq`, dan `ChatXAI`.
+- `run_clarafin_turn(...)` — Entry point eksekusi 1 giliran percakapan lengkap dengan windowing adaptif, deadline 60 detik, cooldown, dan fallback lintas provider otomatis.
 
 ---
 
@@ -179,13 +186,15 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Konfigurasi API Key Gemini
-Salin template `.env.example` menjadi `.env`, lalu isi `GEMINI_API_KEY` milikmu:
+### 2. Konfigurasi API Key (Gemini / Groq / xAI Grok)
+Salin template `.env.example` menjadi `.env`, lalu isi minimal satu key (`GEMINI_API_KEY`, `GROQ_API_KEY` gratis dari `console.groq.com`, dan/atau `XAI_API_KEY` dari `console.x.ai`):
 
 ```bash
 cp .env.example .env
-# Edit .env dan isi GEMINI_API_KEY=...
+# Edit .env dan isi GEMINI_API_KEY / GROQ_API_KEY / XAI_API_KEY
 ```
+
+Atau kamu juga bisa menempelkan API key sementara langsung melalui panel **"API Keys Provider (.env / Sesi)"** di sidebar aplikasi Streamlit.
 
 ### 3. Jalankan Aplikasi Streamlit
 

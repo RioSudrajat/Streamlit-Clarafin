@@ -494,3 +494,27 @@ def test_run_clarafin_turn_missing_keys_and_tool_error_fallback(monkeypatch):
     assert res["provider_used"] == "groq"
     assert res["model_used"] == "qwen/qwen3.8-27b"
 
+
+def test_streamlit_sidebar_renders_multi_provider_controls():
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parent.parent / "ds132.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20.0)
+    at.run()
+    assert not at.exception
+
+    sb_labels = [sb.label for sb in at.sidebar.selectbox]
+    assert "Provider AI" in sb_labels
+    assert "Model AI" in sb_labels
+
+    ti_labels = [ti.label for ti in at.sidebar.text_input]
+    assert "Custom Model ID (opsional)" in ti_labels
+
+    btn_labels = [b.label for b in at.sidebar.button]
+    assert "Muat Model Live (Groq & xAI)" in btn_labels
+
+    at.chat_input[0].set_value("halo clarafin").run()
+    assert not at.exception
+    assert at.session_state["chat_history"][-1]["model_used"] == "prefilter"
+
+

@@ -2059,6 +2059,12 @@ def _init_session_state() -> None:
         st.session_state["quota_used"] = 0
     if "queued_prompt" not in st.session_state:
         st.session_state["queued_prompt"] = None
+    if "ui_api_keys" not in st.session_state:
+        st.session_state["ui_api_keys"] = {prov: "" for prov in PROVIDER_CONFIGS}
+    if "provider_cooldowns" not in st.session_state:
+        st.session_state["provider_cooldowns"] = {}
+    if "live_provider_models" not in st.session_state:
+        st.session_state["live_provider_models"] = {}
 
 
 def _inject_clarafin_styles() -> None:
@@ -2289,10 +2295,57 @@ def _render_action_cards(msg: dict[str, Any], msg_idx: int, db: dict[str, Any]) 
                     st.toast(f"Pre-konsultasi disiapkan untuk {cons['display_name']} ({pkg['package_title']})")
 
 
+def _build_sidebar_model_options(
+    provider_filter: str,
+    live_provider_models: dict[str, list[str]] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Build ordered (provider, model_id, label) options combining curated defaults and fetched live models."""
+    target_providers = PROVIDER_PRIORITY if provider_filter == "all" else (provider_filter,)
+    options: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    live_map = live_provider_models or {}
+
+    for prov in target_providers:
+        prov_label = PROVIDER_CONFIGS[prov]["label"]
+        for item in DEFAULT_MODEL_CATALOG:
+            if item["provider"] != prov:
+                continue
+            key = (prov, item["model_id"])
+            if key not in seen:
+                seen.add(key)
+                options.append((prov, item["model_id"], f"[{prov_label}] {item['model_id']} ({item['tier_note']})"))
+        for live_id in live_map.get(prov, []):
+            key = (prov, live_id)
+            if key not in seen:
+                seen.add(key)
+                options.append((prov, live_id, f"[{prov_label}] {live_id} (Live API)"))
+    return options
+
+
+def _render_ai_message(msg: dict[str, Any], msg_idx: int, db: dict[str, Any]) -> None:
+    """Render one AI chat turn including thinking steps, model badge, analytical charts, and action cards."""
+    steps = msg.get("artifacts", {}).get("thinking_steps", [])
+    if steps:
+        with st.expander(f"Berpikir {msg.get('elapsed_sec', 0)} dtk \u2022 {len(steps)} langkah"):
+            for step in steps:
+                st.write(f"{step['step_number']}. **{step['title']}** - {step['detail']}")
+    st.markdown(msg["text"])
+    if msg.get("is_prefiltered"):
+        st.caption("Prefilter deterministik \u2022 0 kuota AI")
+    elif msg.get("model_used"):
+        prov = msg.get("provider_used") or infer_model_provider(msg["model_used"])
+        prov_label = PROVIDER_CONFIGS.get(prov, {}).get("label", prov)
+        meta = f"Provider: {prov_label} \u2022 Model: {msg['model_used']}"
+        if msg.get("fallback_reason"):
+            meta += f" \u2022 Dialihkan ({msg['fallback_reason']})"
+        st.caption(meta)
+    _render_analytical_cards(msg.get("artifacts", {}))
+    _render_action_cards(msg, msg_idx, db)
+
+
 def main() -> None:
     """Render the Clarafin AI Streamlit web application."""
     load_env_file(".env")
-    gemini_api_key = os.getenv("GEMINI_API_KEY", "")
 
     st.set_page_config(page_title="Clarafin AI - Financial Co-Pilot", page_icon="💸", layout="wide")
     _inject_clarafin_styles()
@@ -2314,11 +2367,91 @@ def main() -> None:
         remaining_label = "Unlimited" if limit_val < 0 else f"{max(0, limit_val - used)} / {limit_val}"
         st.metric("Sisa Kuota AI", remaining_label, help="Sapaan ringan & klik konfirmasi kartu = 0 kuota")
 
-        model_name = st.selectbox("Model Gemini", options=AVAILABLE_MODELS, index=0)
-        if gemini_api_key:
-            st.success("GEMINI_API_KEY aktif dari .env")
+        st.subheader("Model & Provider AI")
+        provider_filter = st.selectbox(
+            "Provider AI",
+            options=["all", *PROVIDER_PRIORITY],
+            format_func=lambda p: "Semua Provider" if p == "all" else PROVIDER_CONFIGS[p]["label"],
+            index=0,
+        )
+        model_options = _build_sidebar_model_options(
+            provider_filter=provider_filter,
+            live_provider_models=st.session_state["live_provider_models"],
+        )
+        selected_option = st.selectbox(
+            "Model AI",
+            options=model_options,
+            format_func=lambda opt: opt[2],
+            index=0,
+        )
+        custom_model_id = st.text_input(
+            "Custom Model ID (opsional)",
+            value="",
+            placeholder="mis. llama-3.3-70b-versatile atau grok-4.7",
+        ).strip()
+
+        if custom_model_id:
+            selected_model_id = custom_model_id
+            selected_provider = (
+                provider_filter
+                if provider_filter != "all"
+                else infer_model_provider(custom_model_id)
+            )
         else:
-            st.error("GEMINI_API_KEY belum tersedia di .env")
+            selected_provider, selected_model_id, _ = selected_option
+
+        with st.expander("API Keys Provider (.env / Sesi)", expanded=False):
+            st.caption("Key yang diketik di sini hanya disimpan sementara di sesi browser (tidak ditulis ke .env).")
+            for prov in PROVIDER_PRIORITY:
+                cfg = PROVIDER_CONFIGS[prov]
+                env_present = bool((os.getenv(cfg["env_var"], "") or "").strip())
+                ui_val = st.session_state["ui_api_keys"].get(prov, "")
+                entered = st.text_input(
+                    cfg["env_var"],
+                    value=ui_val,
+                    type="password",
+                    key=f"input_key_{prov}",
+                ).strip()
+                st.session_state["ui_api_keys"][prov] = entered
+                if entered:
+                    st.caption(f"{cfg['label']}: aktif dari input sesi")
+                elif env_present:
+                    st.caption(f"{cfg['label']}: aktif dari .env")
+                else:
+                    st.caption(f"{cfg['label']}: belum diisi")
+
+        provider_keys = resolve_provider_api_keys(st.session_state["ui_api_keys"])
+        if st.button("Muat Model Live (Groq & xAI)"):
+            loaded_any = False
+            for prov in ("groq", "xai"):
+                if provider_keys.get(prov):
+                    st.session_state["live_provider_models"][prov] = fetch_provider_models(
+                        prov,
+                        provider_keys[prov],
+                    )
+                    loaded_any = True
+            if loaded_any:
+                st.toast("Daftar model live Groq/xAI diperbarui.")
+                st.rerun()
+            else:
+                st.warning("Isi GROQ_API_KEY atau XAI_API_KEY terlebih dahulu untuk memuat daftar model live.")
+
+        sel_cfg = PROVIDER_CONFIGS[selected_provider]
+        if provider_keys.get(selected_provider):
+            st.success(f"{sel_cfg['label']} siap dipakai ({selected_model_id})")
+        elif any(provider_keys.values()):
+            st.warning(f"{sel_cfg['env_var']} belum diisi; permintaan akan fallback ke provider lain yang aktif.")
+        else:
+            st.error("Belum ada API key aktif (.env atau API Keys Provider).")
+
+        now_ts = time.time()
+        active_cd = [
+            f"{k} ({int(exp - now_ts)} dtk)"
+            for k, exp in st.session_state["provider_cooldowns"].items()
+            if exp > now_ts
+        ]
+        if active_cd:
+            st.caption(f"Cooldown aktif: {', '.join(active_cd)}")
 
         st.divider()
         wallets_summary = tool_get_user_wallets(db)
@@ -2346,12 +2479,13 @@ def main() -> None:
             st.session_state["clarafin_db"] = create_default_clarafin_db()
             st.session_state["chat_history"] = []
             st.session_state["quota_used"] = 0
+            st.session_state["provider_cooldowns"] = {}
             st.rerun()
 
     head_left, head_right = st.columns([4, 1])
     with head_left:
         st.title("Clarafin AI")
-        st.caption("Asisten Keuangan Personal: Catat Transaksi Slang, Analisa Arus Kas, & Konsultan Bersertifikat")
+        st.caption("Asisten Keuangan Personal Multi-Provider (Gemini \u2022 Groq \u2022 xAI Grok)")
     with head_right:
         st.write("")
         if st.button("Obrolan Baru (New Chat)", width="stretch"):
@@ -2375,14 +2509,7 @@ def main() -> None:
     for idx, msg in enumerate(st.session_state["chat_history"]):
         with st.chat_message(name=msg["role"]):
             if msg["role"] == "AI":
-                steps = msg.get("artifacts", {}).get("thinking_steps", [])
-                if steps:
-                    with st.expander(f"Berpikir {msg.get('elapsed_sec', 0)} dtk \u2022 {len(steps)} langkah"):
-                        for step in steps:
-                            st.write(f"{step['step_number']}. **{step['title']}** - {step['detail']}")
-                st.markdown(msg["text"])
-                _render_analytical_cards(msg.get("artifacts", {}))
-                _render_action_cards(msg, idx, db)
+                _render_ai_message(msg, idx, db)
             else:
                 st.markdown(msg["text"])
 
@@ -2407,8 +2534,10 @@ def main() -> None:
                     user_prompt=user_prompt,
                     chat_history=history_before,
                     db=db,
-                    api_key=gemini_api_key,
-                    model_name=model_name,
+                    model_name=selected_model_id,
+                    provider=selected_provider,
+                    provider_keys=provider_keys,
+                    cooldowns=st.session_state["provider_cooldowns"],
                 )
             except Exception as exc:
                 st.error(f"Gagal memanggil Clarafin AI: {exc}")
@@ -2418,15 +2547,7 @@ def main() -> None:
         st.session_state["chat_history"].append({"role": "User", "text": user_prompt})
         st.session_state["chat_history"].append(ai_msg)
         msg_idx = len(st.session_state["chat_history"]) - 1
-
-        steps = ai_msg.get("artifacts", {}).get("thinking_steps", [])
-        if steps:
-            with st.expander(f"Berpikir {ai_msg.get('elapsed_sec', 0)} dtk \u2022 {len(steps)} langkah"):
-                for step in steps:
-                    st.write(f"{step['step_number']}. **{step['title']}** - {step['detail']}")
-        st.markdown(ai_msg["text"])
-        _render_analytical_cards(ai_msg.get("artifacts", {}))
-        _render_action_cards(ai_msg, msg_idx, db)
+        _render_ai_message(ai_msg, msg_idx, db)
 
 
 if __name__ == "__main__":
