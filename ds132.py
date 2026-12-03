@@ -1693,15 +1693,76 @@ def create_clarafin_agent_and_artifacts(
     return agent, artifacts
 
 
-def _is_transient_llm_error(exc: Exception) -> bool:
-    """Return True when an LLM exception represents a timeout or transient gateway/network failure."""
+def classify_llm_error(exc: Exception, provider: str = "google") -> str:
+    """Classify an LLM exception to drive provider-aware fallback and cooldown policy."""
     if isinstance(exc, TimeoutError):
-        return True
+        return "transient"
     err_text = f"{type(exc).__name__} {exc}".lower()
+
+    auth_markers = (
+        "401",
+        "403",
+        "402",
+        "invalid api key",
+        "invalid_api_key",
+        "api_key_invalid",
+        "incorrect api key",
+        "unauthorized",
+        "authentication",
+        "permission denied",
+        "insufficient_quota",
+        "billing",
+        "credits",
+        "requests per day",
+        "tokens per day",
+        " rpd",
+        " tpd",
+    )
+    if any(marker in err_text for marker in auth_markers):
+        return "auth_or_quota"
+
+    tool_or_model_markers = (
+        "tool_use_failed",
+        "failed_generation",
+        "invalid tool",
+        "decommissioned",
+        "model_not_found",
+        "model not found",
+        "does not exist",
+        "404",
+    )
+    if any(marker in err_text for marker in tool_or_model_markers):
+        return "model_or_tool_error"
+
+    payload_markers = (
+        "413",
+        "payload too large",
+        "entity too large",
+        "request too large",
+        "context_length_exceeded",
+    )
+    if any(marker in err_text for marker in payload_markers):
+        return "model_rate_or_payload"
+
+    rate_markers = (
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "resource_exhausted",
+        "tpm",
+        "rpm",
+        "tokens per minute",
+        "requests per minute",
+    )
+    if any(marker in err_text for marker in rate_markers):
+        return "org_rate_limit" if provider == "groq" else "model_rate_or_payload"
+
     transient_markers = (
         "504",
         "503",
         "500",
+        "502",
         "deadline_exceeded",
         "deadline exceeded",
         "timed out",
@@ -1716,7 +1777,90 @@ def _is_transient_llm_error(exc: Exception) -> bool:
         "reset by peer",
         "connection",
     )
-    return any(marker in err_text for marker in transient_markers)
+    if any(marker in err_text for marker in transient_markers):
+        return "transient"
+
+    return "fatal_local"
+
+
+def record_provider_cooldown(
+    cooldowns: dict[str, float],
+    provider: str,
+    model_id: str,
+    error_kind: str,
+    now: float | None = None,
+) -> None:
+    """Record temporary provider- or model-level cooldown expiry timestamp in session state."""
+    ts = time.time() if now is None else float(now)
+    if error_kind == "auth_or_quota":
+        key = f"provider:{provider}"
+        cooldowns[key] = max(cooldowns.get(key, 0.0), ts + 300.0)
+    elif error_kind == "org_rate_limit":
+        key = f"provider:{provider}"
+        cooldowns[key] = max(cooldowns.get(key, 0.0), ts + 45.0)
+    elif error_kind == "model_rate_or_payload":
+        key = f"model:{provider}:{model_id}"
+        cooldowns[key] = max(cooldowns.get(key, 0.0), ts + 45.0)
+    elif error_kind == "transient":
+        key = f"model:{provider}:{model_id}"
+        cooldowns[key] = max(cooldowns.get(key, 0.0), ts + 30.0)
+    elif error_kind == "model_or_tool_error":
+        key = f"model:{provider}:{model_id}"
+        cooldowns[key] = max(cooldowns.get(key, 0.0), ts + 120.0)
+
+
+def build_fallback_chain(
+    primary_provider: str,
+    primary_model: str,
+    provider_keys: dict[str, str],
+    cooldowns: dict[str, float] | None = None,
+    now: float | None = None,
+) -> list[tuple[str, str]]:
+    """Build ordered (provider, model_id) fallback chain restricted to active API keys & cooldown state."""
+    has_key = {prov: bool((provider_keys.get(prov) or "").strip()) for prov in PROVIDER_CONFIGS}
+    ordered: list[tuple[str, str]] = []
+
+    def _add(prov: str, mid: str) -> None:
+        cand = (prov, mid)
+        if has_key.get(prov) and mid and cand not in ordered:
+            ordered.append(cand)
+
+    # 1. User's selected primary model + fast same-provider siblings
+    _add(primary_provider, primary_model)
+    for item in DEFAULT_MODEL_CATALOG:
+        if item["provider"] == primary_provider:
+            _add(primary_provider, item["model_id"])
+
+    # 2. Cross-provider fallback order restricted to active keys
+    for prov in PROVIDER_PRIORITY:
+        if prov == primary_provider or not has_key.get(prov):
+            continue
+        for item in DEFAULT_MODEL_CATALOG:
+            if item["provider"] == prov:
+                _add(prov, item["model_id"])
+
+    if not ordered:
+        return []
+
+    ts = time.time() if now is None else float(now)
+    cd = cooldowns or {}
+
+    def _expiry(cand: tuple[str, str]) -> float:
+        prov, mid = cand
+        return max(cd.get(f"provider:{prov}", 0.0), cd.get(f"model:{prov}:{mid}", 0.0))
+
+    active = [cand for cand in ordered if _expiry(cand) <= ts]
+    if active:
+        return active
+
+    # Graceful last resort: if every active candidate is on cooldown, pick earliest-expiring first.
+    ranked = sorted(enumerate(ordered), key=lambda pair: (_expiry(pair[1]), pair[0]))
+    return [cand for _, cand in ranked]
+
+
+def _is_transient_llm_error(exc: Exception) -> bool:
+    """Return True when an LLM exception represents a recoverable timeout, limit, or gateway error."""
+    return classify_llm_error(exc) != "fatal_local"
 
 
 def run_clarafin_turn(

@@ -353,4 +353,34 @@ def test_fetch_provider_models_filters_non_chat_and_handles_errors():
     assert "openai/gpt-oss-120b" in fallback_models
 
 
+def test_error_classification_and_fallback_chain_best_practice():
+    assert ds132.classify_llm_error(RuntimeError("401 Invalid API Key"), "xai") == "auth_or_quota"
+    assert ds132.classify_llm_error(RuntimeError("429 Too Many Requests TPM limit"), "groq") == "org_rate_limit"
+    assert ds132.classify_llm_error(RuntimeError("413 Request entity too large"), "groq") == "model_rate_or_payload"
+    assert ds132.classify_llm_error(RuntimeError("504 DEADLINE_EXCEEDED"), "google") == "transient"
+    assert ds132.classify_llm_error(RuntimeError("tool_use_failed: invalid schema"), "groq") == "model_or_tool_error"
 
+    keys = {"google": "g-key", "groq": "groq-key", "xai": ""}
+    chain = ds132.build_fallback_chain("groq", "openai/gpt-oss-120b", keys)
+    assert chain[0] == ("groq", "openai/gpt-oss-120b")
+    assert all(prov != "xai" for prov, _ in chain)
+    assert ("groq", "qwen/qwen3.8-27b") in chain
+    assert ("google", "gemini-3.5-flash-lite") in chain
+
+
+def test_cooldown_filtering_and_graceful_last_resort():
+    keys = {"google": "g-key", "groq": "groq-key", "xai": ""}
+    cooldowns: dict[str, float] = {}
+    now = 1000.0
+    ds132.record_provider_cooldown(cooldowns, "groq", "openai/gpt-oss-120b", "org_rate_limit", now=now)
+    # Entire groq provider is cooled down, so google moves to front of fallback candidates
+    chain = ds132.build_fallback_chain("groq", "openai/gpt-oss-120b", keys, cooldowns=cooldowns, now=now + 5.0)
+    assert chain[0][0] == "google"
+
+    # Even if ALL active candidates are cooled down, chain is never empty (falls back to earliest-expiring)
+    ds132.record_provider_cooldown(cooldowns, "google", "gemini-3.5-flash-lite", "transient", now=now + 10.0)
+    ds132.record_provider_cooldown(cooldowns, "google", "gemini-3.1-flash-lite", "transient", now=now + 12.0)
+    ds132.record_provider_cooldown(cooldowns, "google", "gemini-4-hydrogen", "transient", now=now + 14.0)
+    chain_all_cooled = ds132.build_fallback_chain("groq", "openai/gpt-oss-120b", keys, cooldowns=cooldowns, now=now + 20.0)
+    assert len(chain_all_cooled) >= 1
+    assert chain_all_cooled[0] == ("google", "gemini-3.5-flash-lite")
