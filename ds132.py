@@ -17,10 +17,13 @@ from typing import Any
 import uuid
 
 from ddgs import DDGS
+import httpx
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
+from langchain_xai import ChatXAI
 import pandas as pd
 import streamlit as st
 
@@ -30,11 +33,52 @@ FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
 DEFAULT_LLM_TIMEOUT_SEC = 20.0
 DEFAULT_WEB_SEARCH_TIMEOUT_SEC = 4.0
 DEFAULT_TURN_TIMEOUT_SEC = 60.0
-AVAILABLE_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
+
+PROVIDER_PRIORITY: tuple[str, ...] = ("google", "groq", "xai")
+
+PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
+    "google": {
+        "label": "Google Gemini",
+        "env_var": "GEMINI_API_KEY",
+        "default_model": "gemini-3.5-flash-lite",
+        "models_url": "",
+        "history_msg_limit": 10,
+        "history_char_limit": 1000,
+    },
+    "groq": {
+        "label": "Groq (Gratis)",
+        "env_var": "GROQ_API_KEY",
+        "default_model": "openai/gpt-oss-120b",
+        "models_url": "https://api.groq.com/openai/v1/models",
+        "history_msg_limit": 6,
+        "history_char_limit": 600,
+    },
+    "xai": {
+        "label": "xAI Grok",
+        "env_var": "XAI_API_KEY",
+        "default_model": "grok-4.3",
+        "models_url": "https://api.x.ai/v1/models",
+        "history_msg_limit": 10,
+        "history_char_limit": 1000,
+    },
+}
+
+DEFAULT_MODEL_CATALOG: list[dict[str, Any]] = [
+    {"provider": "google", "model_id": "gemini-3.5-flash-lite", "tier_note": "Cepat • Default", "supports_tools": True},
+    {"provider": "google", "model_id": "gemini-3.1-flash-lite", "tier_note": "Flash Lite", "supports_tools": True},
+    {"provider": "google", "model_id": "gemini-4-hydrogen", "tier_note": "Eksperimental", "supports_tools": True},
+    {"provider": "groq", "model_id": "openai/gpt-oss-120b", "tier_note": "Free Plan • Tool Use", "supports_tools": True},
+    {"provider": "groq", "model_id": "qwen/qwen3.8-27b", "tier_note": "Free Plan • Parallel Tools", "supports_tools": True},
+    {"provider": "groq", "model_id": "openai/gpt-oss-20b", "tier_note": "Free Plan • Ultra Cepat", "supports_tools": True},
+    {"provider": "groq", "model_id": "meta-models/muse-spark-open", "tier_note": "Free Plan • Parallel Tools", "supports_tools": True},
+    {"provider": "groq", "model_id": "minimaxai/minimax-m2.7", "tier_note": "Free Plan • Parallel Tools", "supports_tools": True},
+    {"provider": "xai", "model_id": "grok-4.3", "tier_note": "Cepat & Hemat", "supports_tools": True},
+    {"provider": "xai", "model_id": "grok-4.7", "tier_note": "Flagship Grok", "supports_tools": True},
+    {"provider": "xai", "model_id": "grok-4.20-0309-non-reasoning", "tier_note": "1M Context", "supports_tools": True},
+    {"provider": "xai", "model_id": "grok-build-0.1", "tier_note": "Ekonomis", "supports_tools": True},
 ]
+
+AVAILABLE_MODELS = [item["model_id"] for item in DEFAULT_MODEL_CATALOG]
 
 QUOTA_PLANS: dict[str, dict[str, Any]] = {
     "free": {"label": "Free", "limit": 40, "price_idr": 0},
@@ -1276,21 +1320,141 @@ def build_clarafin_system_prompt(current_date_wib: str | None = None) -> str:
     )
 
 
+_NON_CHAT_MODEL_MARKERS: tuple[str, ...] = (
+    "whisper",
+    "tts",
+    "guard",
+    "safeguard",
+    "imagine",
+    "image",
+    "video",
+    "voice",
+    "embed",
+    "moderation",
+)
+
+
+def infer_model_provider(model_name: str, explicit_provider: str | None = None) -> str:
+    """Resolve provider key ('google' | 'groq' | 'xai') from explicit selection or model identifier."""
+    if explicit_provider and explicit_provider in PROVIDER_CONFIGS:
+        return explicit_provider
+    clean_id = (model_name or "").strip()
+    for item in DEFAULT_MODEL_CATALOG:
+        if item["model_id"] == clean_id:
+            return item["provider"]
+    lowered = clean_id.lower()
+    if lowered.startswith("grok"):
+        return "xai"
+    if (
+        "/" in lowered
+        or lowered.startswith(("llama", "qwen", "mixtral", "gemma", "deepseek", "minimax", "muse"))
+    ):
+        return "groq"
+    return "google"
+
+
+def get_model_spec(model_name: str, explicit_provider: str | None = None) -> dict[str, Any]:
+    """Return metadata specification for a curated or custom model ID."""
+    provider = infer_model_provider(model_name, explicit_provider=explicit_provider)
+    for item in DEFAULT_MODEL_CATALOG:
+        if item["provider"] == provider and item["model_id"] == model_name:
+            return {**item, **PROVIDER_CONFIGS[provider]}
+    return {
+        "provider": provider,
+        "model_id": model_name,
+        "tier_note": "Custom",
+        "supports_tools": True,
+        **PROVIDER_CONFIGS[provider],
+    }
+
+
+def resolve_provider_api_keys(session_keys: dict[str, str] | None = None) -> dict[str, str]:
+    """Resolve active API keys per provider from UI session overrides or environment variables."""
+    resolved: dict[str, str] = {}
+    for prov, cfg in PROVIDER_CONFIGS.items():
+        ui_val = (session_keys or {}).get(prov, "")
+        env_val = os.getenv(cfg["env_var"], "")
+        clean_ui = str(ui_val).strip() if ui_val else ""
+        clean_env = str(env_val).strip() if env_val else ""
+        resolved[prov] = clean_ui or clean_env
+    return resolved
+
+
+def fetch_provider_models(
+    provider: str,
+    api_key: str,
+    timeout_sec: float = 5.0,
+    http_get: Any = None,
+) -> list[str]:
+    """Fetch active chat-capable models from Groq or xAI /models endpoints, falling back cleanly."""
+    curated = [item["model_id"] for item in DEFAULT_MODEL_CATALOG if item["provider"] == provider]
+    cfg = PROVIDER_CONFIGS.get(provider)
+    if not cfg or not cfg["models_url"] or not (api_key or "").strip():
+        return curated
+
+    getter = http_get or httpx.get
+    try:
+        resp = getter(
+            cfg["models_url"],
+            headers={"Authorization": f"Bearer {api_key.strip()}"},
+            timeout=timeout_sec,
+        )
+        if getattr(resp, "status_code", 200) >= 400:
+            return curated
+        payload = resp.json()
+        raw_items = payload.get("data", []) if isinstance(payload, dict) else []
+        filtered: list[str] = []
+        for entry in raw_items:
+            mid = str(entry.get("id", "")).strip() if isinstance(entry, dict) else ""
+            if not mid:
+                continue
+            low = mid.lower()
+            if any(marker in low for marker in _NON_CHAT_MODEL_MARKERS):
+                continue
+            if mid not in filtered:
+                filtered.append(mid)
+        return filtered or curated
+    except Exception:
+        return curated
+
+
 def build_chat_llm(
     api_key: str,
     model_name: str = DEFAULT_MODEL_NAME,
     timeout_sec: float = DEFAULT_LLM_TIMEOUT_SEC,
     max_retries: int = 1,
-) -> ChatGoogleGenerativeAI:
-    """Create ChatGoogleGenerativeAI with bounded HTTP timeouts so sockets never hang indefinitely."""
+    provider: str | None = None,
+) -> Any:
+    """Create a bounded LangChain chat client for Google Gemini, Groq, or xAI Grok."""
+    target_provider = infer_model_provider(model_name, explicit_provider=provider)
+    bounded_timeout = float(timeout_sec)
+
+    if target_provider == "groq":
+        return ChatGroq(
+            model=model_name,
+            api_key=api_key,
+            timeout=bounded_timeout,
+            max_retries=max_retries,
+            temperature=0.2,
+        )
+
+    if target_provider == "xai":
+        return ChatXAI(
+            model=model_name,
+            api_key=api_key,
+            timeout=bounded_timeout,
+            max_retries=max_retries,
+            temperature=0.2,
+        )
+
     # Gemini API returns 400 INVALID_ARGUMENT if X-Server-Timeout is < 10s.
-    server_timeout = max(10.0, float(timeout_sec))
+    server_timeout = max(10.0, bounded_timeout)
     kwargs: dict[str, Any] = {
         "model": model_name,
         "google_api_key": api_key,
         "timeout": server_timeout,
         "max_retries": max_retries,
-        "client_args": {"timeout": float(timeout_sec)},
+        "client_args": {"timeout": bounded_timeout},
     }
     if "gemini-3.5" not in model_name:
         kwargs["temperature"] = 0.2

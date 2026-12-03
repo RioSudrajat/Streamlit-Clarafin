@@ -295,3 +295,62 @@ def test_run_clarafin_turn_falls_back_on_deadline_exceeded(monkeypatch):
     assert any("fallback" in step["title"].lower() for step in res["artifacts"]["thinking_steps"])
 
 
+def test_provider_registry_and_multi_provider_llm_factory(monkeypatch):
+    assert ds132.infer_model_provider("gemini-3.5-flash-lite") == "google"
+    assert ds132.infer_model_provider("openai/gpt-oss-120b") == "groq"
+    assert ds132.infer_model_provider("qwen/qwen3.8-27b") == "groq"
+    assert ds132.infer_model_provider("grok-4.3") == "xai"
+    assert ds132.infer_model_provider("custom-model", explicit_provider="groq") == "groq"
+
+    groq_llm = ds132.build_chat_llm(api_key="gsk_dummy", model_name="openai/gpt-oss-120b", provider="groq", timeout_sec=12.0)
+    assert type(groq_llm).__name__ == "ChatGroq"
+    assert groq_llm.model_name == "openai/gpt-oss-120b"
+
+    xai_llm = ds132.build_chat_llm(api_key="xai_dummy", model_name="grok-4.3", provider="xai", timeout_sec=12.0)
+    assert type(xai_llm).__name__ == "ChatXAI"
+    assert xai_llm.model_name == "grok-4.3"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-env")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-env")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    keys = ds132.resolve_provider_api_keys({"groq": "groq-ui", "xai": "  "})
+    assert keys == {"google": "gem-env", "groq": "groq-ui", "xai": ""}
+
+
+def test_fetch_provider_models_filters_non_chat_and_handles_errors():
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [
+                {"id": "openai/gpt-oss-120b"},
+                {"id": "whisper-large-v3"},
+                {"id": "openai/gpt-oss-safeguard-20b"},
+                {"id": "qwen/qwen3.8-27b"},
+            ]}
+
+    models = ds132.fetch_provider_models("groq", "gsk_dummy", http_get=lambda *a, **kw: FakeResp())
+    assert models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+
+    class FakeXaiResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [
+                {"id": "grok-4.3"},
+                {"id": "grok-imagine-image"},
+                {"id": "grok-imagine-video"},
+                {"id": "grok-4.7"},
+            ]}
+
+    xai_models = ds132.fetch_provider_models("xai", "xai_dummy", http_get=lambda *a, **kw: FakeXaiResp())
+    assert xai_models == ["grok-4.3", "grok-4.7"]
+
+    def raise_err(*_args, **_kwargs):
+        raise RuntimeError("network")
+
+    fallback_models = ds132.fetch_provider_models("groq", "gsk_dummy", http_get=raise_err)
+    assert "openai/gpt-oss-120b" in fallback_models
+
+
+
