@@ -1308,7 +1308,7 @@ def build_clarafin_system_prompt(current_date_wib: str | None = None) -> str:
         "3. Pahami slang nominal Indonesia: rb/k = ribu, jt = juta, seceng = Rp 1.000, goceng = Rp 5.000, ceban = Rp 10.000, gocap = Rp 50.000, cepek = Rp 100.000, boncos = pengeluaran berlebih.\n\n"
         "ATURAN TOOL CALLING & ANTI-HALUSINASI:\n"
         "1. WAJIB memanggil get_user_wallets, get_cashflow_summary, atau get_budget_and_bills_status sebelum menyebut angka saldo, pengeluaran, pemasukan, budget, goal, atau tagihan pengguna. Jangan pernah mengarang angka.\n"
-        "2. Untuk mencatat transaksi (pemasukan, pengeluaran, transfer), WAJIB memanggil check_and_prepare_transaction. Jika status='missing_wallet', sampaikan dompet yang sudah ada dan beri tahu user bahwa draf transaksi ditahan sampai user membuat dompet tersebut atau memilih dompet lain.\n"
+        "2. Untuk mencatat transaksi (pemasukan, pengeluaran, transfer), WAJIB memanggil check_and_prepare_transaction HANYA untuk transaksi baru di pesan user terbaru dalam SATU daftar items=[...] (jangan memecah satu prompt multi-item ke beberapa pemanggilan dan jangan mengulang draf dari riwayat chat sebelumnya kecuali diminta user). Jika status='missing_wallet', sampaikan dompet yang sudah ada dan beri tahu user bahwa draf transaksi ditahan sampai user membuat dompet tersebut atau memilih dompet lain.\n"
         "3. Untuk membuat target tabungan, anggaran kategori, atau pengingat tagihan, panggil propose_goal_draft, propose_budget_draft, atau propose_bill_draft.\n"
         "4. Untuk pertanyaan aliran uang menyeluruh ('uangku lari ke mana'), panggil get_cashflow_summary(period='last_month' atau sesuai permintaan, group_by='income_to_expense_flow'). Untuk pengeluaran item/merchant spesifik ('kopi'), pakai group_by='merchant' dan keyword_filter.\n\n"
         "ATURAN HELPFUL HINT NETRAL + REKOMENDASI KONSULTAN:\n"
@@ -1569,25 +1569,36 @@ def create_clarafin_agent_and_artifacts(
         default_wallet_hint: str = "",
     ) -> dict[str, Any]:
         """Validasi dompet dan siapkan draf transaksi (tanpa langsung mengubah saldo).
+        Jika ada beberapa item pada 1 prompt, kirim SEMUA sekaligus dalam satu list items.
         Setiap item pada items berisi: title (str), amount_idr (int atau slang seperti '25rb'),
         type ('expense'|'income'|'transfer'), raw_category (str), wallet_hint (str opsional),
         target_wallet_hint (str jika transfer)."""
         res = tool_check_and_prepare_transaction(db, items=items, default_wallet_hint=default_wallet_hint)
         if res["status"] == "missing_wallet":
-            artifacts["wallet_creation_draft"] = res["wallet_creation_draft"]
-            artifacts["transaction_draft"] = None
+            new_w = res["wallet_creation_draft"]
+            existing_w = artifacts.get("wallet_creation_draft")
+            if existing_w and existing_w.get("institution_id") == new_w.get("institution_id"):
+                existing_w["pending_items"].extend(new_w.get("pending_items", []))
+            else:
+                artifacts["wallet_creation_draft"] = new_w
             _log_step(
                 "Validasi prasyarat dompet",
-                f"Dompet {res['wallet_creation_draft']['institution_name']} belum terdaftar; draf transaksi ditahan",
+                f"Dompet {new_w['institution_name']} belum terdaftar; draf transaksi ditahan",
             )
-        else:
-            artifacts["transaction_draft"] = res["transaction_draft"]
-            artifacts["wallet_creation_draft"] = None
-            _log_step(
-                "Menyiapkan draf transaksi",
-                f"{res['transaction_draft']['item_count']} item senilai {format_idr(res['transaction_draft']['total_amount_idr'])}",
-            )
-        return res
+            return res
+
+        merged = _merge_transaction_draft(artifacts.get("transaction_draft"), res["transaction_draft"])
+        artifacts["transaction_draft"] = merged
+        artifacts["wallet_creation_draft"] = None
+        _log_step(
+            "Menyiapkan draf transaksi",
+            f"{merged['item_count']} item senilai {format_idr(merged['total_amount_idr'])}",
+        )
+        return {
+            "status": "ready",
+            "transaction_draft": merged,
+            "wallet_creation_draft": None,
+        }
 
     @tool
     def propose_goal_draft(
@@ -1901,6 +1912,57 @@ _ERROR_KIND_LABELS: dict[str, str] = {
 }
 
 
+def _merge_transaction_draft(
+    existing_draft: dict[str, Any] | None,
+    new_draft: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge consecutive ready transaction_draft calls in one turn without overwriting earlier items."""
+    merged_items: list[dict[str, Any]] = list(existing_draft.get("items", [])) if existing_draft else []
+    seen = {
+        (
+            it.get("title"),
+            int(it.get("amount_idr", 0)),
+            it.get("type"),
+            it.get("wallet_id"),
+            it.get("target_wallet_id"),
+        )
+        for it in merged_items
+    }
+    for it in new_draft.get("items", []):
+        key = (
+            it.get("title"),
+            int(it.get("amount_idr", 0)),
+            it.get("type"),
+            it.get("wallet_id"),
+            it.get("target_wallet_id"),
+        )
+        if key not in seen:
+            seen.add(key)
+            merged_items.append(it)
+    return {
+        "items": merged_items,
+        "total_amount_idr": sum(int(it.get("amount_idr", 0)) for it in merged_items),
+        "item_count": len(merged_items),
+    }
+
+
+def _build_draft_history_note(msg: dict[str, Any]) -> str:
+    """Summarize past turn draft confirmation state so LLMs do not re-emit old transaction drafts."""
+    artifacts = msg.get("artifacts") or {}
+    states = msg.get("card_states") or {}
+    notes: list[str] = []
+    tx_state = states.get("tx")
+    if tx_state == "confirmed":
+        notes.append("Draf transaksi giliran ini SUDAH dikonfirmasi & dicatat user; jangan dibuat ulang.")
+    elif tx_state == "cancelled":
+        notes.append("Draf transaksi giliran ini SUDAH dibatalkan user; jangan dibuat ulang.")
+    elif artifacts.get("transaction_draft") or artifacts.get("wallet_creation_draft"):
+        notes.append("Draf transaksi giliran sebelumnya terpisah; jangan masukkan ke draf baru kecuali diminta.")
+    if any(states.get(k) == "confirmed" for k in ("goal", "budget", "bill")):
+        notes.append("Draf perencanaan giliran ini sudah dikonfirmasi user.")
+    return ("\n[Status UI: " + " ".join(notes) + "]") if notes else ""
+
+
 def _build_windowed_messages(
     chat_history: list[dict[str, Any]],
     user_prompt: str,
@@ -1912,10 +1974,16 @@ def _build_windowed_messages(
     char_limit = int(cfg.get("history_char_limit", 1000))
     windowed: list[Any] = []
     for msg in chat_history[-msg_limit:]:
-        content = str(msg.get("text", ""))[:char_limit]
+        raw_text = str(msg.get("text", ""))
         if msg["role"] == "User":
-            windowed.append(HumanMessage(content=content))
+            windowed.append(HumanMessage(content=raw_text[:char_limit]))
         elif msg["role"] == "AI":
+            note = _build_draft_history_note(msg)
+            if note:
+                keep_len = max(0, char_limit - len(note))
+                content = (raw_text[:keep_len] + note)[:char_limit]
+            else:
+                content = raw_text[:char_limit]
             windowed.append(AIMessage(content=content))
     windowed.append(HumanMessage(content=user_prompt))
     return windowed

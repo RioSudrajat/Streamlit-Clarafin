@@ -603,4 +603,70 @@ def test_google_429_with_billing_help_url_not_misclassified_as_auth():
     assert ds132.classify_llm_error(err, "google") == "model_rate_or_payload"
 
 
+def test_multiple_prepare_tx_calls_in_same_turn_merge_instead_of_overwriting(monkeypatch):
+    captured_tools: list = []
+
+    def fake_create_agent(*, model, tools, system_prompt):
+        captured_tools.extend(tools)
+        return object()
+
+    monkeypatch.setattr(ds132, "create_agent", fake_create_agent)
+    db = ds132.create_default_clarafin_db(reference_date=date(2026, 11, 27))
+    _, artifacts = ds132.create_clarafin_agent_and_artifacts(
+        db=db,
+        api_key="dummy-key",
+        model_name="gemini-3.5-flash-lite",
+        provider="google",
+    )
+    prepare_tool = next(t for t in captured_tools if t.name == "check_and_prepare_transaction")
+
+    # Simulate an LLM splitting multi-item prompts across multiple tool invocations in one turn
+    prepare_tool.invoke({
+        "items": [
+            {"title": "Ngopi Kenangan", "amount_idr": "25k", "type": "expense", "raw_category": "kopi"},
+            {"title": "Parkir", "amount_idr": "goceng", "type": "expense", "raw_category": "parkir"},
+        ],
+        "default_wallet_hint": "gopay",
+    })
+    prepare_tool.invoke({
+        "items": [
+            {"title": "Ayam Geprek", "amount_idr": "noban", "type": "expense", "raw_category": "makan"},
+        ],
+        "default_wallet_hint": "gopay",
+    })
+
+    draft = artifacts["transaction_draft"]
+    assert draft is not None
+    assert draft["item_count"] == 3
+    assert draft["total_amount_idr"] == 50000
+    assert [it["title"] for it in draft["items"]] == ["Ngopi Kenangan", "Parkir", "Ayam Geprek"]
+
+
+def test_windowed_messages_annotates_past_draft_status_within_char_limit():
+    history = [
+        {"role": "User", "text": "meja baru gopek pake gopay"},
+        {
+            "role": "AI",
+            "text": "Draf transaksi Meja baru Rp 500.000 sudah siap. Apakah kamu ingin menyimpan transaksi ini?" + (" padding" * 80),
+            "artifacts": {"transaction_draft": {"items": [{"title": "Meja baru"}], "item_count": 1, "total_amount_idr": 500000}},
+            "card_states": {"tx": "confirmed"},
+        },
+        {"role": "User", "text": "catat makan siang 30k"},
+        {
+            "role": "AI",
+            "text": "Draf makan siang siap.",
+            "artifacts": {"transaction_draft": {"items": [{"title": "Makan siang"}], "item_count": 1, "total_amount_idr": 30000}},
+            "card_states": {},
+        },
+    ]
+
+    msgs = ds132._build_windowed_messages(history, "catat ngopi 25k pake gopay", provider="groq")
+    ai_hist_1 = msgs[1].content
+    ai_hist_2 = msgs[3].content
+    assert len(ai_hist_1) <= 600
+    assert "sudah dikonfirmasi" in ai_hist_1.lower()
+    assert "giliran sebelumnya" in ai_hist_2.lower() or "jangan dibuat ulang" in ai_hist_2.lower()
+
+
+
 
